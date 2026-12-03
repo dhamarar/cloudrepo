@@ -464,10 +464,10 @@
     },
     {
         "iconUrl": "https://virtuavixen.com/wp-content/uploads/2025/11/virtuavixen_logo_transparent.webp",
-        "fileHash": "sha256-cdd124e2c3a8f25248e90763fc4f050d1fc7e99695dbb151defb1d4a15454ac5",
+        "fileHash": "sha256-8a1e85e4df24ff7f258356241bb24fcc6b145fcde93d4e0b48bcd72397bbb8fe",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/dhamarar/cloudrepo",
-        "fileSize": 29950,
+        "fileSize": 31705,
         "status": 2,
         "language": "en",
         "authors": [
@@ -476,7 +476,7 @@
         "tvTypes": [
             "NSFW"
         ],
-        "version": 4,
+        "version": 5,
         "internalName": "VirtuaVixen",
         "description": "VirtuaVixen - AI Generated Porn Videos",
         "url": "https://raw.githubusercontent.com/dhamarar/cloudrepo/builds/VirtuaVixen.cs3",
