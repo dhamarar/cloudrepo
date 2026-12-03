@@ -2,40 +2,205 @@
 
 package com.byayzen
 
+import android.webkit.CookieManager
+import com.lagradost.api.Log
+import com.lagradost.cloudstream3.network.WebViewResolver
+import kotlinx.coroutines.runBlocking
 import okhttp3.Interceptor
 import okhttp3.Request
 import okhttp3.Response
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
-// Site Bunny Shield arkasinda: sadece UA+Referer ile gelen istekleri PoW challenge'ina (403, CDN-Challenge)
-// dusuruyor, tarayici gibi basliklar tasiyan istegi gecirir. WebView/PoW cozumu gerekmiyor.
+// Site Bunny Shield arkasinda: bazi isteklerde tarayici basliklari gecse de istek sayisi/IP'ye gore
+// 403 CDN-Challenge (Argon2 PoW) tetikleyebiliyor. Challenge geldiginde WebViewResolver ile cozup
+// bunny_shield cerezlerini CookieManager uzerinden OkHttp oturumuna aktarir.
 class BunnyShieldKiller : Interceptor {
     companion object {
-        // Sayfa, poster ve video istekleri ayni masaustu UA ile gider.
-        const val USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36"
+        private const val TAG = "BunnyShieldKiller"
+        const val USER_AGENT =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+        private val NEVER = Regex(".^")
+        private val ANY_URL = Regex(".")
+        private val NON_HTML_PATH = Regex(
+            """/get_file/|\.(?:mp4|m4v|mov|mkv|webm|m3u8|mpd|jpg|jpeg|png|webp|gif|svg|css|js|woff2?)(?:$|\?)""",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val CHALLENGE_CHECK_JS = """
+            (function() {
+                try {
+                    var html = document.documentElement ? document.documentElement.innerHTML : '';
+                    var title = document.title || '';
+                    if (!html || html.indexOf('bunny-shield') !== -1 || html.indexOf('data-pow') !== -1 || title.indexOf('Establishing a secure connection') !== -1) {
+                        return 'challenge';
+                    }
+                    if ((document.readyState === 'complete' || document.readyState === 'interactive') && html.length > 5000) {
+                        return 'ready';
+                    }
+                    return 'loading';
+                } catch (e) {
+                    return 'error';
+                }
+            })();
+        """.trimIndent()
     }
 
-    // Site cerezleri (kt_acctoken, PHPSESSID, bunny_shield_id_...). Video URL'sindeki v-acctoken bunlara bagli.
+    // Site cerezleri (kt_acctoken, PHPSESSID, bunny_shield, bunny_shield_chk, bunny_shield_id_...).
     private val jar = ConcurrentHashMap<String, String>()
+    private val solveLock = Any()
+
+    fun currentUserAgent(): String =
+        WebViewResolver.webViewUserAgent?.takeIf { it.isNotBlank() } ?: USER_AGENT
 
     override fun intercept(chain: Interceptor.Chain): Response {
-        val response = chain.proceed(withBrowserHeaders(chain.request()))
+        val originalRequest = chain.request()
+        val firstResponse = chain.proceed(withBrowserHeaders(originalRequest))
+        collectSetCookies(firstResponse)
+
+        if (!isBunnyChallenge(firstResponse)) {
+            return firstResponse
+        }
+
+        val challengeUrl = resolveChallengePageUrl(originalRequest)
+        val beforeSolveCookies = snapshotCookies(challengeUrl)
+        firstResponse.close()
+
+        val solved = solveChallenge(challengeUrl, beforeSolveCookies)
+        Log.d(TAG, "Bunny Shield challenge for $challengeUrl solved=$solved")
+
+        return chain.proceed(withBrowserHeaders(originalRequest))
+    }
+
+    private fun isBunnyChallenge(response: Response): Boolean {
+        if (response.header("CDN-Challenge").equals("true", ignoreCase = true)) {
+            return true
+        }
+        if (response.code !in listOf(403, 503)) {
+            return false
+        }
+        if (response.header("ErrorCode") == "112") {
+            return true
+        }
+        val snippet = runCatching { response.peekBody(4096).string() }.getOrNull().orEmpty()
+        return snippet.contains("bunny-shield", ignoreCase = true) ||
+            snippet.contains("data-pow", ignoreCase = true) ||
+            snippet.contains("Establishing a secure connection", ignoreCase = true)
+    }
+
+    private fun resolveChallengePageUrl(request: Request): String {
+        val url = request.url
+        val origin = "${url.scheme}://${url.host}"
+        if (!NON_HTML_PATH.containsMatchIn(url.encodedPath)) {
+            return url.toString()
+        }
+        val referer = request.header("Referer")?.trim()
+        if (!referer.isNullOrEmpty() &&
+            referer.startsWith(origin, ignoreCase = true) &&
+            !NON_HTML_PATH.containsMatchIn(referer)
+        ) {
+            return referer
+        }
+        return "$origin/"
+    }
+
+    private fun solveChallenge(challengeUrl: String, beforeSolveCookies: Map<String, String>): Boolean {
+        synchronized(solveLock) {
+            syncCookiesFromWebView(challengeUrl)
+            val afterWaitCookies = snapshotCookies(challengeUrl)
+            val prevShield = beforeSolveCookies["bunny_shield"]
+            val currShield = afterWaitCookies["bunny_shield"]
+            if (!currShield.isNullOrEmpty() && currShield != prevShield) {
+                return true
+            }
+
+            // Suresi dolmus bunny_shield cerezlerini temizle ki WebView yeni challenge alabilsin.
+            jar.remove("bunny_shield")
+            jar.remove("bunny_shield_chk")
+
+            val pageReady = AtomicBoolean(false)
+            val solverHeaders = buildMap {
+                put("Referer", challengeUrl)
+                mergedCookieHeader(challengeUrl, null)?.let { put("Cookie", it) }
+            }
+
+            runCatching {
+                runBlocking {
+                    WebViewResolver(
+                        interceptUrl = NEVER,
+                        additionalUrls = listOf(ANY_URL),
+                        userAgent = null,
+                        useOkhttp = false,
+                        script = CHALLENGE_CHECK_JS,
+                        scriptCallback = { payload ->
+                            val value = payload.trim().removeSurrounding("\"")
+                            if (value == "ready") {
+                                pageReady.set(true)
+                            }
+                        },
+                        timeout = 25_000L
+                    ).resolveUsingWebView(
+                        url = challengeUrl,
+                        referer = challengeUrl,
+                        headers = solverHeaders,
+                        requestCallBack = {
+                            syncCookiesFromWebView(challengeUrl)
+                            val newShield = jar["bunny_shield"]
+                            val hasFreshShield = !newShield.isNullOrEmpty() && newShield != prevShield
+                            hasFreshShield || pageReady.get()
+                        }
+                    )
+                }
+            }.onFailure {
+                Log.e(TAG, "WebView challenge solver error: ${it.message}")
+            }
+
+            syncCookiesFromWebView(challengeUrl)
+            val finalShield = jar["bunny_shield"]
+            return pageReady.get() || (!finalShield.isNullOrEmpty() && finalShield != prevShield)
+        }
+    }
+
+    private fun collectSetCookies(response: Response) {
         response.headers("Set-Cookie").forEach { line ->
-            val pair = line.substringBefore(";")
+            val parts = line.split(";")
+            val pair = parts.firstOrNull() ?: return@forEach
             val name = pair.substringBefore("=").trim()
             val value = pair.substringAfter("=", "").trim()
             if (name.isEmpty()) return@forEach
-            if (value.isEmpty()) jar.remove(name) else jar[name] = value
+            val expired = parts.drop(1).any { attr ->
+                val trimmed = attr.trim()
+                trimmed.startsWith("max-age=", ignoreCase = true) &&
+                    (trimmed.substringAfter("=").trim().toLongOrNull() ?: 1L) <= 0L
+            }
+            if (value.isEmpty() || expired) jar.remove(name) else jar[name] = value
         }
-        return response
+    }
+
+    private fun syncCookiesFromWebView(url: String) {
+        val raw = runCatching { CookieManager.getInstance()?.getCookie(url) }.getOrNull() ?: return
+        raw.split(";").forEach { part ->
+            val name = part.substringBefore("=").trim()
+            val value = part.substringAfter("=", "").trim()
+            if (name.isNotEmpty() && value.isNotEmpty()) {
+                jar[name] = value
+            }
+        }
+    }
+
+    private fun snapshotCookies(url: String): Map<String, String> {
+        syncCookiesFromWebView(url)
+        return HashMap(jar)
     }
 
     private fun withBrowserHeaders(request: Request): Request {
+        val url = request.url.toString()
         val isMedia = request.url.encodedPath.contains("/get_file/") ||
             request.header("Sec-Fetch-Dest").equals("video", ignoreCase = true)
 
         val b = request.newBuilder()
-            .header("User-Agent", USER_AGENT)
+            .header("User-Agent", currentUserAgent())
             .header("Accept-Language", "en-US,en;q=0.9")
 
         if (isMedia) {
@@ -54,11 +219,12 @@ class BunnyShieldKiller : Interceptor {
                 .header("Sec-Fetch-User", "?1")
         }
 
-        mergedCookieHeader(request.header("Cookie"))?.let { b.header("Cookie", it) }
+        mergedCookieHeader(url, request.header("Cookie"))?.let { b.header("Cookie", it) }
         return b.build()
     }
 
-    private fun mergedCookieHeader(existing: String?): String? {
+    private fun mergedCookieHeader(url: String, existing: String?): String? {
+        syncCookiesFromWebView(url)
         if (existing.isNullOrBlank() && jar.isEmpty()) return null
         val merged = LinkedHashMap<String, String>()
         existing?.split(";")?.forEach { part ->
@@ -70,18 +236,31 @@ class BunnyShieldKiller : Interceptor {
         return merged.entries.joinToString("; ") { "${it.key}=${it.value}" }.takeIf { it.isNotEmpty() }
     }
 
-    private fun cookies(): String? =
-        jar.entries.joinToString("; ") { "${it.key}=${it.value}" }.takeIf { it.isNotEmpty() }
+    private fun cookies(url: String): String? {
+        syncCookiesFromWebView(url)
+        return jar.entries.joinToString("; ") { "${it.key}=${it.value}" }.takeIf { it.isNotEmpty() }
+    }
+
+    fun imageHeaders(referer: String): Map<String, String> = buildMap {
+        put("User-Agent", currentUserAgent())
+        put("Referer", referer)
+        put("Accept", "image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8")
+        put("Accept-Language", "en-US,en;q=0.9")
+        put("Sec-Fetch-Dest", "image")
+        put("Sec-Fetch-Mode", "no-cors")
+        put("Sec-Fetch-Site", "same-origin")
+        cookies(referer)?.let { put("Cookie", it) }
+    }
 
     /** Oynatici (get_file) icin basliklar: medya istegi gibi gorunmeli, yoksa Shield 403 verir. */
     fun mediaHeaders(referer: String): Map<String, String> = buildMap {
         put("Referer", referer)
-        put("User-Agent", USER_AGENT)
+        put("User-Agent", currentUserAgent())
         put("Accept", "*/*")
         put("Accept-Language", "en-US,en;q=0.9")
         put("Sec-Fetch-Dest", "video")
         put("Sec-Fetch-Mode", "no-cors")
         put("Sec-Fetch-Site", "same-origin")
-        cookies()?.let { put("Cookie", it) }
+        cookies(referer)?.let { put("Cookie", it) }
     }
 }

@@ -20,16 +20,8 @@ class Pimpbunny : MainAPI() {
     private val tag              = "gizlikeyif_${name}"
     private val cloudflareKiller = BunnyShieldKiller()
 
-    // Bunny Shield, sadece UA+Referer ile gelen gorsel isteklerini 403'luyor; tarayici gibi basliklar gerekiyor.
-    private val imageHeaders = mapOf(
-        "User-Agent" to BunnyShieldKiller.USER_AGENT,
-        "Referer" to "$mainUrl/",
-        "Accept" to "image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
-        "Accept-Language" to "en-US,en;q=0.9",
-        "Sec-Fetch-Dest" to "image",
-        "Sec-Fetch-Mode" to "no-cors",
-        "Sec-Fetch-Site" to "same-origin"
-    )
+    private fun imageHeaders(): Map<String, String> =
+        cloudflareKiller.imageHeaders("$mainUrl/")
 
     override val mainPage = mainPageOf(
         "${mainUrl}/videos" to "Newest Videos",
@@ -67,6 +59,17 @@ class Pimpbunny : MainAPI() {
     )
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        if (request.name == "Featured Videos" && page > 1) {
+            return newHomePageResponse(
+                list = HomePageList(
+                    name = request.name,
+                    list = emptyList(),
+                    isHorizontalImages = true
+                ),
+                hasNext = false
+            )
+        }
+
         val url = if (page <= 1) {
             request.data
         } else {
@@ -86,9 +89,21 @@ class Pimpbunny : MainAPI() {
         }.let { if (it.isNotEmpty()) "$it .col, $it .ui-card-root__0dWeQJ" else ".col, .ui-card-root__0dWeQJ" }
 
         val isModel = request.name == "Newest Models"
+        val currentImageHeaders = imageHeaders()
         val home = document.select(selector).mapNotNull {
-            it.toSearchResult(isModel)
+            it.toSearchResult(isModel, currentImageHeaders)
         }.distinctBy { it.url }
+
+        val paginationLinks = document.select("ul.includes-pagination-list__0cyzaJ li a")
+        val hasNext = when {
+            request.name == "Featured Videos" -> false
+            home.isEmpty() -> false
+            paginationLinks.isNotEmpty() -> paginationLinks.any {
+                (it.text().trim().toIntOrNull() ?: 0) > page ||
+                    it.text().contains("Next", ignoreCase = true)
+            }
+            else -> true
+        }
 
         return newHomePageResponse(
             list = HomePageList(
@@ -96,7 +111,7 @@ class Pimpbunny : MainAPI() {
                 list = home,
                 isHorizontalImages = true
             ),
-            hasNext = home.isNotEmpty()
+            hasNext = hasNext
         )
     }
 
@@ -115,7 +130,10 @@ class Pimpbunny : MainAPI() {
             ?.substringBefore(",")?.trim()?.substringBefore(" ")?.takeIf { it.isNotEmpty() && !it.startsWith("data:") }
     }
 
-    private fun Element.toSearchResult(isModel: Boolean = true): SearchResponse? {
+    private fun Element.toSearchResult(
+        isModel: Boolean = true,
+        posterHeadersMap: Map<String, String> = imageHeaders()
+    ): SearchResponse? {
         if (this.hasClass("item--adv-thumb") || this.hasClass("js-adv-thumb-item") || this.hasClass("is-adv-randomized") || this.selectFirst("div.qualtiy:contains(AD)") != null) return null
         val anchor = this.selectFirst("a.ui-card-link__KxRw6l, a")
         val rawHref = anchor?.attr("href")?.trim() ?: return null
@@ -123,8 +141,13 @@ class Pimpbunny : MainAPI() {
         if (!rawHref.startsWith("/") && !rawHref.startsWith(mainUrl)) return null
 
         val href = fixUrlNull(rawHref) ?: return null
+        val normalized = href.trimEnd('/')
+        if (normalized == mainUrl || normalized == "$mainUrl/videos" || normalized == "$mainUrl/onlyfans-creators" || normalized == "$mainUrl/categories") {
+            return null
+        }
 
         val title = this.selectFirst(".ui-card-title__igirYJ, .text-truncate")?.text()?.trim()
+            ?.takeIf { it.isNotEmpty() }
             ?: return null
         val img = this.selectFirst("img.ui-card-thumbnail__8dZcLX, img")
         val posterUrl = fixUrlNull(pickImage(img))
@@ -132,12 +155,12 @@ class Pimpbunny : MainAPI() {
         return if (isModel || href.contains("/onlyfans-creators/")) {
             newTvSeriesSearchResponse(title, href, TvType.NSFW) {
                 this.posterUrl = posterUrl
-                this.posterHeaders = imageHeaders
+                this.posterHeaders = posterHeadersMap
             }
         } else {
             newMovieSearchResponse(title, href, TvType.NSFW) {
                 this.posterUrl = posterUrl
-                this.posterHeaders = imageHeaders
+                this.posterHeaders = posterHeadersMap
             }
         }
     }
@@ -150,9 +173,10 @@ class Pimpbunny : MainAPI() {
             interceptor = cloudflareKiller,
             headers = mapOf("Referer" to "$mainUrl/")
         ).document
+        val currentImageHeaders = imageHeaders()
         // Arama sayfasi video kartlarinin yaninda creator kartlari da icerir; sadece videolar.
         val results = document.select(".col, .ui-card-root__0dWeQJ").mapNotNull {
-            it.toSearchResult(isModel = false)
+            it.toSearchResult(isModel = false, posterHeadersMap = currentImageHeaders)
         }.filter { !it.url.contains("/onlyfans-creators/") && !it.url.contains("/onlyfans-models/") }
             .distinctBy { it.url }
 
@@ -163,23 +187,29 @@ class Pimpbunny : MainAPI() {
 
     override suspend fun load(url: String): LoadResponse? {
         Log.d(tag, "Load url: $url")
-        val document = app.get(
+        val response = app.get(
             url,
             interceptor = cloudflareKiller,
             headers = mapOf("Referer" to "$mainUrl/")
-        ).document
+        )
+        if (response.code !in 200..299) {
+            Log.e(tag, "Load failed for $url with HTTP ${response.code}")
+            return null
+        }
+        val document = response.document
 
-        val title = document.selectFirst("meta[property=og:title]")?.attr("content")?.trim()
-            ?: document.selectFirst("div.pages-view-video-video-text__wO4wIS, div.pages-view-video-video-title__9lYVyi")?.text()?.trim()
-            ?: document.selectFirst("h1:not(:contains(This site is for adults only))")?.text()?.trim()
+        val title = document.selectFirst("meta[property=og:title]")?.attr("content")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: document.selectFirst("div.pages-view-video-video-text__wO4wIS, div.pages-view-video-video-title__9lYVyi")?.text()?.trim()?.takeIf { it.isNotEmpty() }
+            ?: document.selectFirst("h1:not(:contains(This site is for adults only))")?.text()?.trim()?.takeIf { it.isNotEmpty() }
+            ?: document.selectFirst("title")?.text()?.substringBefore(" | ")?.trim()?.takeIf { it.isNotEmpty() }
             ?: return null
 
-        val description = document.selectFirst("meta[property=og:description]")?.attr("content")?.trim()
-            ?: document.selectFirst("div.pages-view-video-description__CuSQws, div.blocks-model-view-creator-description__MQ09nz")?.text()?.trim()
+        val description = document.selectFirst("meta[property=og:description]")?.attr("content")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: document.selectFirst("div.pages-view-video-description__CuSQws, div.blocks-model-view-creator-description__MQ09nz")?.text()?.trim()?.takeIf { it.isNotEmpty() }
 
-        val mainPoster = fixUrlNull(document.selectFirst("meta[property=og:image]")?.attr("content"))
-            ?: fixUrlNull(document.selectFirst("div.pages-view-video-player-wrapper__8D_N_ img, div.blocks-model-view-thumbnail__z5_Ral img")?.attr("data-original"))
-            ?: fixUrlNull(document.selectFirst("div.pages-view-video-player-wrapper__8D_N_ img, div.blocks-model-view-thumbnail__z5_Ral img")?.attr("src"))
+        val fallbackPosterImg = document.selectFirst("div.pages-view-video-player-wrapper__8D_N_ img, div.blocks-model-view-thumbnail__z5_Ral img")
+        val mainPoster = fixUrlNull(document.selectFirst("meta[property=og:image]")?.attr("content")?.trim()?.takeIf { it.isNotEmpty() })
+            ?: fixUrlNull(pickImage(fallbackPosterImg))
 
         val duration = document.selectFirst("meta[property=video:duration]")?.attr("content")?.toIntOrNull()?.let { sec ->
             maxOf(1, (sec + 30) / 60)
@@ -200,11 +230,11 @@ class Pimpbunny : MainAPI() {
             .distinct()
 
         val actors = document.select("ul.pages-view-video-models__OeBRr0 li, div.blocks-model-view-title__7xX3ZF").mapNotNull {
-            val name = it.selectFirst("div.pages-view-video-model-title__jPOPZM a, h1, a")?.text()?.trim() ?: return@mapNotNull null
-            if (name.equals("Models", ignoreCase = true) || name.isEmpty()) return@mapNotNull null
+            val actorName = it.selectFirst("div.pages-view-video-model-title__jPOPZM a, h1, a")?.text()?.trim() ?: return@mapNotNull null
+            if (actorName.equals("Models", ignoreCase = true) || actorName.isEmpty()) return@mapNotNull null
             val imgElement = it.selectFirst("img")
-            val image = fixUrlNull(imgElement?.attr("data-original")?.ifEmpty { null } ?: imgElement?.attr("src"))
-            Actor(name, image)
+            val image = fixUrlNull(pickImage(imgElement))
+            Actor(actorName, image)
         }.ifEmpty {
             Regex("""video_models:\s*['"]([^'"]+)['"]""").find(document.html())?.groupValues?.get(1)?.split(",")?.mapNotNull {
                 val n = it.trim()
@@ -212,17 +242,21 @@ class Pimpbunny : MainAPI() {
             } ?: emptyList()
         }.distinct()
 
-        val recommendations = document.select("div#list_videos_similar_videos_items div.ui-card-root__0dWeQJ, div.ui-card-root__0dWeQJ")
+        val currentImageHeaders = imageHeaders()
+        val recommendations = document.select("div#list_videos_similar_videos_items div.ui-card-root__0dWeQJ")
+            .ifEmpty { document.select("div.ui-card-root__0dWeQJ") }
             .distinct()
-            .mapNotNull { it.toSearchResult() }
+            .mapNotNull { it.toSearchResult(posterHeadersMap = currentImageHeaders) }
+            .filter { it.url != url }
+            .distinctBy { it.url }
 
         val isSeries = url.contains("/onlyfans-creators/") || url.contains("/categories/")
 
         return if (isSeries) {
             val episodes = mutableListOf<Episode>()
-            val lastPage = document.select("ul.includes-pagination-list__0cyzaJ li a").mapNotNull {
+            val lastPage = (document.select("ul.includes-pagination-list__0cyzaJ li a").mapNotNull {
                 it.text().trim().toIntOrNull()
-            }.maxOrNull() ?: 1
+            }.maxOrNull() ?: 1).coerceAtMost(10)
 
             for (i in 1..lastPage) {
                 val pageUrl = if (i == 1) url else "${url.removeSuffix("/")}/$i/"
@@ -232,24 +266,26 @@ class Pimpbunny : MainAPI() {
                     headers = mapOf("Referer" to "$mainUrl/")
                 ).document
 
-                pageDoc.select("#list_videos_model_video_list_items .ui-card-video__Iv9u1W")
-                    .forEach { card ->
-                        val epHref = fixUrlNull(card.selectFirst("a.ui-card-link__KxRw6l")?.attr("href"))
-                        if (epHref != null) {
-                            episodes.add(newEpisode(epHref) {
-                                this.name = card.selectFirst(".ui-card-title__igirYJ")?.text()?.trim()
-                                val epImgElement = card.selectFirst("img")
-                                this.posterUrl = if (epImgElement != null) {
-                                    fixUrlNull(pickImage(epImgElement))
-                                } else null
-                            })
-                        }
+                val cards = pageDoc.select("#list_videos_model_video_list_items .ui-card-video__Iv9u1W")
+                    .ifEmpty { pageDoc.select(".ui-card-video__Iv9u1W, .ui-card-root__0dWeQJ") }
+
+                cards.forEach { card ->
+                    val epHref = fixUrlNull(card.selectFirst("a.ui-card-link__KxRw6l, a")?.attr("href"))
+                    if (epHref != null && epHref.contains("/videos/")) {
+                        episodes.add(newEpisode(epHref) {
+                            this.name = card.selectFirst(".ui-card-title__igirYJ, .text-truncate")?.text()?.trim()
+                            val epImgElement = card.selectFirst("img")
+                            this.posterUrl = if (epImgElement != null) {
+                                fixUrlNull(pickImage(epImgElement))
+                            } else null
+                        })
                     }
+                }
             }
 
             newTvSeriesLoadResponse(title, url, TvType.NSFW, episodes.distinctBy { it.data }) {
                 this.posterUrl = mainPoster ?: actors.firstOrNull()?.image
-                this.posterHeaders = imageHeaders
+                this.posterHeaders = currentImageHeaders
                 this.plot = description
                 this.tags = tags
                 this.duration = duration
@@ -260,7 +296,7 @@ class Pimpbunny : MainAPI() {
         } else {
             newMovieLoadResponse(title, url, TvType.NSFW, url) {
                 this.posterUrl = mainPoster ?: actors.firstOrNull()?.image
-                this.posterHeaders = imageHeaders
+                this.posterHeaders = currentImageHeaders
                 this.plot = description
                 this.duration = duration
                 this.year = year
