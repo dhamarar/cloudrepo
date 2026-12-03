@@ -307,10 +307,10 @@
     },
     {
         "iconUrl": "https://t0.gstatic.com/faviconV2?client=SOCIAL&type=FAVICON&fallback_opts=TYPE,SIZE,URL&url=https://www.pornhub.com/&size=128",
-        "fileHash": "sha256-3000368ad1fd445a5a4a525c187ea07d43d4a1e13d3cdff191dcf72727626a50",
+        "fileHash": "sha256-6f71622c2018a8ec9b500a694301603481df2929ab2b18ce272c002e0b4fcd7d",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/dhamarar/cloudrepo",
-        "fileSize": 25089,
+        "fileSize": 64091,
         "status": 1,
         "language": "en",
         "authors": [
@@ -319,7 +319,7 @@
         "tvTypes": [
             "NSFW"
         ],
-        "version": 6,
+        "version": 7,
         "internalName": "PornHub",
         "description": "Welcome to Pornhub.com, home of the best hardcore free porn videos with the hottest adult stars. Get full length scenes from your favorite porn studios 24/7!",
         "url": "https://raw.githubusercontent.com/dhamarar/cloudrepo/builds/PornHub.cs3",
