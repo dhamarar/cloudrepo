@@ -286,10 +286,10 @@
     },
     {
         "iconUrl": "https://t2.gstatic.com/faviconV2?client=SOCIAL&type=FAVICON&fallback_opts=TYPE,SIZE,URL&url=https://pimpbunny.com/&size=128",
-        "fileHash": "sha256-21829d65392c827a0294f7e1a7c691676630c369336c486b8dd17f294e341d91",
+        "fileHash": "sha256-c19043ed97f97c4c54954152cc09f7e667e7c9f429e1809c3288ab00299db16e",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/dhamarar/cloudrepo",
-        "fileSize": 43717,
+        "fileSize": 49390,
         "status": 1,
         "language": "en",
         "authors": [
@@ -299,7 +299,7 @@
         "tvTypes": [
             "NSFW"
         ],
-        "version": 1,
+        "version": 2,
         "internalName": "Pimpbunny",
         "description": "Looking for the hottest content on the internet? PimpBunny brings you the hottest porn videos and lets you chat with the content creators.",
         "url": "https://raw.githubusercontent.com/dhamarar/cloudrepo/builds/Pimpbunny.cs3",
