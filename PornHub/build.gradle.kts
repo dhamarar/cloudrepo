@@ -1,5 +1,9 @@
 // ! Bu araç @Kraptor123 tarafından | @Cs-GizliKeyif için yazılmıştır.
-version = 6
+version = 7
+
+dependencies {
+    implementation("androidx.appcompat:appcompat:1.7.1")
+}
 
 cloudstream {
     authors     = listOf("kraptor")
