@@ -19,25 +19,77 @@ class VirtuaVixen : MainAPI() {
 
     companion object {
         private const val USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        private const val GEO_COOKIE = "vv_geo=id"
+        private const val PREFIX_GLOBAL = "global:"
     }
 
     override val mainPage = mainPageOf(
         "all-videos/page/%d/" to "Newest",
         "best-ai-porn-videos-week/page/%d/" to "Best Week",
+        "hot-id" to "Hottest in Asia",
+        "global:best-ai-porn-videos-week/page/%d/" to "Best Week (Global)",
         "best-ai-porn-videos-month/page/%d/" to "Best Month",
-        "best-ai-porn-videos-of-all-time/page/%d/" to "Best All Time"
+        "best-ai-porn-videos-of-all-time/page/%d/" to "Best All Time",
+        "category/futa/page/%d/" to "Futa",
+        "category/fucking/page/%d/" to "Fucking",
+        "category/big-tits/page/%d/" to "Big Tits",
+        "category/blowjob/page/%d/" to "Blowjob",
+        "category/cumshot/page/%d/" to "Cumshot",
+        "category/fantasy/page/%d/" to "Fantasy",
+        "category/doggystyle/page/%d/" to "Doggystyle",
+        "category/blonde/page/%d/" to "Blonde",
+        "category/anal/page/%d/" to "Anal",
+        "category/semi-realistic/page/%d/" to "Semi Realistic",
+        "category/pov/page/%d/" to "POV",
+        "category/asian/page/%d/" to "Asian",
+        "category/creampie/page/%d/" to "Creampie",
+        "category/masturbating/page/%d/" to "Masturbating",
+        "category/missionary/page/%d/" to "Missionary",
+        "category/bbc/page/%d/" to "BBC",
+        "category/lesbian/page/%d/" to "Lesbian",
+        "category/redhead/page/%d/" to "Redhead",
+        "category/bdsm/page/%d/" to "BDSM",
+        "category/dildo/page/%d/" to "Dildo",
+        "category/bukkake/page/%d/" to "Bukkake",
+        "category/titjobs/page/%d/" to "Titjobs",
+        "category/ebony/page/%d/" to "Ebony",
+        "category/horror-porn/page/%d/" to "Horror Porn",
+        "category/dancing/page/%d/" to "Dancing"
     )
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val pageUrl = if (page <= 1) {
-            "$mainUrl/${request.data.replace("page/%d/", "")}"
-        } else {
-            "$mainUrl/${request.data.format(page)}"
+        if (request.data == "hot-id") {
+            if (page > 1) return newHomePageResponse(request.name, emptyList(), hasNext = false)
+            val document = app.get(
+                "$mainUrl/",
+                headers = mapOf(
+                    "User-Agent" to USER_AGENT,
+                    "Cookie" to GEO_COOKIE
+                )
+            ).document
+            val items = document.select("section#hot-id article.vve-card, section#hot-id div.btp_post_card, section#hot-id div.card")
+                .mapNotNull { it.toSearchResult() }
+            return newHomePageResponse(request.name, items, hasNext = false)
         }
 
-        val document = app.get(pageUrl, headers = mapOf("User-Agent" to USER_AGENT)).document
+        val isGlobal = request.data.startsWith(PREFIX_GLOBAL)
+        val rawPath = request.data.removePrefix(PREFIX_GLOBAL)
+        val pageUrl = if (page <= 1) {
+            "$mainUrl/${rawPath.replace("page/%d/", "")}"
+        } else {
+            "$mainUrl/${rawPath.format(page)}"
+        }
+
+        val headers = buildMap {
+            put("User-Agent", USER_AGENT)
+            if (!isGlobal) put("Cookie", GEO_COOKIE)
+        }
+
+        val document = app.get(pageUrl, headers = headers).document
         val items = document.select("article.vve-card, div.btp_post_card, div.card").mapNotNull { it.toSearchResult() }
-        return newHomePageResponse(request.name, items, hasNext = items.isNotEmpty())
+        val hasNext = items.isNotEmpty() &&
+            document.selectFirst("nav.vve-pagination a.next, a.next.page-numbers, link[rel=next]") != null
+        return newHomePageResponse(request.name, items, hasNext = hasNext)
     }
 
     private fun Element.toSearchResult(): SearchResponse? {
