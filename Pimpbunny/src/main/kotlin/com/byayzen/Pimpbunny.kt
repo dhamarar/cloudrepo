@@ -152,7 +152,7 @@ class Pimpbunny : MainAPI() {
         val img = this.selectFirst("img.ui-card-thumbnail__8dZcLX, img")
         val posterUrl = fixUrlNull(pickImage(img))
 
-        return if (isModel || href.contains("/onlyfans-creators/")) {
+        return if (isModel || href.contains("/onlyfans-creators/") || href.contains("/onlyfans-models/")) {
             newTvSeriesSearchResponse(title, href, TvType.NSFW) {
                 this.posterUrl = posterUrl
                 this.posterHeaders = posterHeadersMap
@@ -174,11 +174,10 @@ class Pimpbunny : MainAPI() {
             headers = mapOf("Referer" to "$mainUrl/")
         ).document
         val currentImageHeaders = imageHeaders()
-        // Arama sayfasi video kartlarinin yaninda creator kartlari da icerir; sadece videolar.
+        // Arama sayfasi creator ve video kartlarini icerir; model kartlari Series olarak acilir.
         val results = document.select(".col, .ui-card-root__0dWeQJ").mapNotNull {
             it.toSearchResult(isModel = false, posterHeadersMap = currentImageHeaders)
-        }.filter { !it.url.contains("/onlyfans-creators/") && !it.url.contains("/onlyfans-models/") }
-            .distinctBy { it.url }
+        }.distinctBy { it.url }
 
         return newSearchResponseList(results, hasNext = results.isNotEmpty())
     }
@@ -243,14 +242,29 @@ class Pimpbunny : MainAPI() {
         }.distinct()
 
         val currentImageHeaders = imageHeaders()
-        val recommendations = document.select("div#list_videos_similar_videos_items div.ui-card-root__0dWeQJ")
+        val castRecommendations = document.select("ul.pages-view-video-models__OeBRr0 li").mapNotNull { li ->
+            val modelLink = li.selectFirst("div.pages-view-video-model-title__jPOPZM a, a[href*=/onlyfans-creators/], a[href*=/onlyfans-models/]")
+                ?: return@mapNotNull null
+            val modelHref = fixUrlNull(modelLink.attr("href").trim()) ?: return@mapNotNull null
+            val modelName = modelLink.text().trim().takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            if (modelName.equals("Models", ignoreCase = true)) return@mapNotNull null
+            val modelPoster = fixUrlNull(pickImage(li.selectFirst("img")))
+            newTvSeriesSearchResponse(modelName, modelHref, TvType.NSFW) {
+                this.posterUrl = modelPoster
+                this.posterHeaders = currentImageHeaders
+            }
+        }
+
+        val similarRecommendations = document.select("div#list_videos_similar_videos_items div.ui-card-root__0dWeQJ")
             .ifEmpty { document.select("div.ui-card-root__0dWeQJ") }
             .distinct()
             .mapNotNull { it.toSearchResult(posterHeadersMap = currentImageHeaders) }
+
+        val recommendations = (castRecommendations + similarRecommendations)
             .filter { it.url != url }
             .distinctBy { it.url }
 
-        val isSeries = url.contains("/onlyfans-creators/") || url.contains("/categories/")
+        val isSeries = url.contains("/onlyfans-creators/") || url.contains("/onlyfans-models/") || url.contains("/categories/")
 
         return if (isSeries) {
             val episodes = mutableListOf<Episode>()
