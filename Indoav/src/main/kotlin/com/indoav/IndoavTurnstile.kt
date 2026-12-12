@@ -1,7 +1,7 @@
 package com.indoav
 
 import android.annotation.SuppressLint
-import android.app.AlertDialog
+import android.app.Dialog
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
@@ -13,9 +13,11 @@ import android.os.Looper
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.ViewGroup
+import android.view.Window
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -106,7 +108,7 @@ object IndoavTurnstile {
 
         return suspendCancellableCoroutine { continuation ->
             val completed = AtomicBoolean(false)
-            var dialogRef: AlertDialog? = null
+            var dialogRef: Dialog? = null
             var webViewRef: WebView? = null
 
             fun cleanupOnMain() {
@@ -175,7 +177,7 @@ object IndoavTurnstile {
                 }
 
                 val titleView = TextView(activity).apply {
-                    text = "Verifikasi IndoAV — Tap ▶ lalu selesaikan verifikasi"
+                    text = "Memuat halaman verifikasi..."
                     setTextColor(Color.WHITE)
                     textSize = 13f
                     typeface = Typeface.create("sans-serif", Typeface.BOLD)
@@ -238,7 +240,6 @@ object IndoavTurnstile {
                     }
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
-                    settings.databaseEnabled = true
                     settings.cacheMode = WebSettings.LOAD_DEFAULT
                     settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                     settings.useWideViewPort = true
@@ -248,6 +249,7 @@ object IndoavTurnstile {
                     settings.setNeedInitialFocus(true)
                     isFocusable = true
                     isFocusableInTouchMode = true
+                    minimumHeight = dp(200)
                     setBackgroundColor(Color.BLACK)
 
                     CookieManager.getInstance().setAcceptCookie(true)
@@ -300,18 +302,37 @@ object IndoavTurnstile {
                     webViewClient = object : WebViewClient() {
                         override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                             super.onPageStarted(view, url, favicon)
+                            titleView.text = "Memuat halaman verifikasi..."
+                            view?.evaluateJavascript(OBSERVER_JS, null)
+                        }
+
+                        override fun onPageCommitVisible(view: WebView?, url: String?) {
+                            super.onPageCommitVisible(view, url)
                             view?.evaluateJavascript(OBSERVER_JS, null)
                         }
 
                         override fun onPageFinished(view: WebView?, url: String?) {
                             super.onPageFinished(view, url)
+                            titleView.text = "Verifikasi IndoAV — Tap ▶ lalu selesaikan verifikasi"
                             view?.evaluateJavascript(OBSERVER_JS, null)
+                        }
+
+                        override fun onReceivedError(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                            error: WebResourceError?
+                        ) {
+                            super.onReceivedError(view, request, error)
+                            if (request?.isForMainFrame == true) {
+                                titleView.text = "Gagal memuat (${error?.description ?: "error"}). Tap Ulang."
+                            }
                         }
 
                         override fun shouldOverrideUrlLoading(
                             view: WebView?,
                             request: WebResourceRequest?
                         ): Boolean {
+                            if (request?.isForMainFrame == false) return false
                             val reqUri = request?.url ?: return false
                             return !isAllowedUri(reqUri)
                         }
@@ -356,13 +377,21 @@ object IndoavTurnstile {
                     )
                 )
 
-                val dialog = AlertDialog.Builder(activity)
-                    .setView(outer)
-                    .setCancelable(true)
-                    .create()
+                val dialog = Dialog(activity).apply {
+                    requestWindowFeature(Window.FEATURE_NO_TITLE)
+                    setContentView(
+                        outer,
+                        ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                    )
+                    setCancelable(true)
+                }
                 dialogRef = dialog
 
                 btnReload.setOnClickListener {
+                    titleView.text = "Memuat ulang..."
                     webView.loadUrl(embedUrl, mapOf("Referer" to referer))
                 }
                 btnCancel.setOnClickListener { finish(null) }
