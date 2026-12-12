@@ -255,6 +255,12 @@ class Indoav : MainAPI() {
 
     // --------------------------------------------------------------- Pemutaran
 
+    private data class StreamOption(
+        val identifier: String,
+        val label: String,
+        val isHeaderMp4: Boolean
+    )
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -281,33 +287,92 @@ class Indoav : MainAPI() {
             val label = element.attr("aria-label").trim().removePrefix("Stream ").trim()
             if (label.isBlank()) return@mapNotNull null
             val identifier = if (label == "EM") fileCode else slug
-            if (identifier.isBlank()) null else identifier to label
-        }.distinct()
+            val isHeaderMp4 = element.attr("data-header-mp4") == "1"
+            if (identifier.isBlank()) null else StreamOption(identifier, label, isHeaderMp4)
+        }.distinctBy { it.identifier to it.label }
 
         var found = false
-        for ((identifier, label) in streams) {
-            val token = IndoavCrypto.buildToken(identifier, label)
-            val m3u8 = resolveStream(pageUrl, token) ?: continue
-            val localUrl = IndoavProxy.playlistUrl(m3u8, pageUrl) ?: continue
+        val fallbackHeaderCandidates = mutableListOf<StreamOption>()
+
+        // 1. Jalur HLS lama (/video/load/<token>/) tanpa memerlukan interaksi WebView.
+        for (stream in streams.filter { !it.isHeaderMp4 }) {
+            val token = IndoavCrypto.buildToken(stream.identifier, stream.label)
+            val m3u8 = resolveStream(pageUrl, token)
+            if (m3u8 != null) {
+                val localUrl = IndoavProxy.playlistUrl(m3u8, pageUrl) ?: continue
+                callback(
+                    newExtractorLink(
+                        name = "$name - ${stream.label}",
+                        source = name,
+                        url = localUrl,
+                        type = ExtractorLinkType.M3U8
+                    ) {
+                        this.referer = "$mainUrl/"
+                        this.headers = mapOf(
+                            "User-Agent" to userAgent,
+                            "Referer" to "$mainUrl/"
+                        )
+                        this.quality = Qualities.Unknown.value
+                    }
+                )
+                found = true
+            } else {
+                fallbackHeaderCandidates.add(stream)
+            }
+        }
+
+        if (found) return true
+
+        // 2. Jalur Header-MP4 baru (`data-header-mp4="1"` / header-mp4-player):
+        //    memerlukan verifikasi Turnstile di WebView, lalu di-stream via IndoavProxy.
+        val headerStreams = streams.filter { it.isHeaderMp4 }.ifEmpty {
+            fallbackHeaderCandidates.filter { isEmbedHeaderMp4(it, pageUrl) }
+        }
+        if (headerStreams.isEmpty()) return false
+
+        for (stream in headerStreams) {
+            val encodedId = java.net.URLEncoder.encode(stream.identifier, "UTF-8").replace("+", "%20")
+            val encodedLabel = java.net.URLEncoder.encode(stream.label, "UTF-8").replace("+", "%20")
+            val embedUrl = "$mainUrl/video/embed/$encodedId/$encodedLabel"
+
+            val info = IndoavTurnstile.resolveHeaderMp4(embedUrl, pageUrl) ?: continue
+            val localUrl = IndoavProxy.headerMp4Url(
+                url = info.url,
+                key = info.key,
+                iv = info.iv,
+                encryptedHeaderSize = info.encryptedHeaderSize,
+                objectSize = info.objectSize,
+                userAgent = info.userAgent
+            ) ?: continue
 
             callback(
                 newExtractorLink(
-                    name = "$name - $label",
+                    name = "$name - ${stream.label}",
                     source = name,
                     url = localUrl,
-                    type = ExtractorLinkType.M3U8
+                    type = ExtractorLinkType.VIDEO
                 ) {
-                    this.referer = "$mainUrl/"
-                    this.headers = mapOf(
-                        "User-Agent" to userAgent,
-                        "Referer" to "$mainUrl/"
-                    )
                     this.quality = Qualities.Unknown.value
                 }
             )
             found = true
+            break
         }
-        return found
+
+        if (!found) {
+            throw ErrorLoadingException("Verifikasi IndoAV dibatalkan atau gagal.")
+        }
+        return true
+    }
+
+    private suspend fun isEmbedHeaderMp4(stream: StreamOption, pageUrl: String): Boolean = try {
+        val encodedId = java.net.URLEncoder.encode(stream.identifier, "UTF-8").replace("+", "%20")
+        val encodedLabel = java.net.URLEncoder.encode(stream.label, "UTF-8").replace("+", "%20")
+        val embedUrl = "$mainUrl/video/embed/$encodedId/$encodedLabel"
+        val html = app.get(embedUrl, headers = htmlHeaders(pageUrl)).text
+        html.contains("header-mp4-player") || html.contains("vcHeaderMp4")
+    } catch (_: Exception) {
+        false
     }
 
     /** `POST /video/load/<token>/` -> URL m3u8 (masih terenkripsi RC4). */

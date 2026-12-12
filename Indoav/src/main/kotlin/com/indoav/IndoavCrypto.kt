@@ -4,6 +4,7 @@ import android.util.Base64
 import java.security.SecureRandom
 import java.util.Calendar
 import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
@@ -162,6 +163,27 @@ object IndoavCrypto {
             if (pad in 1..16 && pad <= plain.size) plain.copyOf(plain.size - pad) else plain
         } catch (_: Exception) {
             raw
+        }
+    }
+
+    /**
+     * Mendekripsi header MP4 (`0..encryptedHeaderSize-1`) yang dienkripsi AES-GCM
+     * oleh player `header-mp4-player`.
+     */
+    fun decryptHeaderGcm(cipherBytes: ByteArray, keyBase64: String, ivBase64: String): ByteArray? {
+        return try {
+            val keyBytes = Base64.decode(keyBase64, Base64.DEFAULT)
+            val ivBytes = Base64.decode(ivBase64, Base64.DEFAULT)
+            if (keyBytes.isEmpty() || ivBytes.isEmpty() || cipherBytes.size <= 16) return null
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(
+                Cipher.DECRYPT_MODE,
+                SecretKeySpec(keyBytes, "AES"),
+                GCMParameterSpec(128, ivBytes)
+            )
+            cipher.doFinal(cipherBytes)
+        } catch (_: Exception) {
+            null
         }
     }
 
