@@ -122,10 +122,10 @@
     },
     {
         "iconUrl": "https://www.indoav.com/img/favicon/favicon-32x32.png",
-        "fileHash": "sha256-933e5709e702d603d0265088f1c833bcfeea7209c099eee9e4d33488c934e3c1",
+        "fileHash": "sha256-bfd49cef702314d9e5c19a6eb4673ed45e8b8e392726dc30ef8cf85b2b57ba09",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/dhamarar/cloudrepo",
-        "fileSize": 52557,
+        "fileSize": 52980,
         "status": 2,
         "language": "id",
         "authors": [
@@ -134,7 +134,7 @@
         "tvTypes": [
             "NSFW"
         ],
-        "version": 2,
+        "version": 3,
         "internalName": "Indoav",
         "description": "IndoAV - Nonton video bokep Indonesia viral terbaru kualitas HD, lengkap dengan trending dan pencarian.",
         "url": "https://raw.githubusercontent.com/dhamarar/cloudrepo/builds/Indoav.cs3",
