@@ -3,6 +3,7 @@ package com.avtub
 import com.lagradost.api.Log
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
+import kotlinx.coroutines.delay
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.nodes.Document
@@ -26,7 +27,7 @@ class Avtub : MainAPI() {
 
     companion object {
         private const val TAG = "Avtub"
-        private const val REQUEST_TIMEOUT_SECONDS = 25L
+        private const val REQUEST_TIMEOUT_SECONDS = 30L
         private const val USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     }
@@ -40,7 +41,8 @@ class Avtub : MainAPI() {
     private suspend fun getDocument(url: String, referer: String = "$mainUrl/"): Document {
         val headers = defaultHeaders + mapOf("Referer" to referer)
         var lastError: Exception? = null
-        repeat(2) { attempt ->
+        repeat(3) { attempt ->
+            if (attempt > 0) delay(400L)
             try {
                 return app.get(
                     url,

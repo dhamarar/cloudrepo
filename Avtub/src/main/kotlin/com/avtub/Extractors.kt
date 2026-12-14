@@ -35,7 +35,7 @@ data class PlaybackResponse(
     @JsonProperty("playback") val playback: PlaybackData? = null
 )
 
-private const val EXTRACTOR_TIMEOUT_SECONDS = 20L
+private const val EXTRACTOR_TIMEOUT_SECONDS = 25L
 private const val DEFAULT_USER_AGENT =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 private val ORIGIN_REGEX = Regex("""^(https?://[^/]+)""")
@@ -90,26 +90,29 @@ open class MorenciusExtractor : ExtractorApi() {
             }.distinct()
 
             for (m3u8Url in resolvedUrls) {
-                val playlistHeaders = mapOf(
+                val streamHeaders = mapOf(
+                    "User-Agent" to DEFAULT_USER_AGENT,
                     "Origin" to embedOrigin,
-                    "User-Agent" to DEFAULT_USER_AGENT
+                    "Referer" to "$embedOrigin/"
                 )
                 val playlistRes = runCatching {
                     app.get(
                         m3u8Url,
                         referer = "$embedOrigin/",
-                        headers = playlistHeaders,
+                        headers = streamHeaders,
                         timeout = EXTRACTOR_TIMEOUT_SECONDS
                     )
                 }.getOrNull() ?: continue
 
                 if (playlistRes.code in 200..299 && playlistRes.text.contains("#EXTM3U")) {
-                    val links = M3u8Helper.generateM3u8(
-                        source = name,
-                        streamUrl = m3u8Url,
-                        referer = "$embedOrigin/",
-                        headers = mapOf("Origin" to embedOrigin)
-                    )
+                    val links = runCatching {
+                        M3u8Helper.generateM3u8(
+                            source = name,
+                            streamUrl = m3u8Url,
+                            referer = "$embedOrigin/",
+                            headers = streamHeaders
+                        )
+                    }.getOrDefault(emptyList())
                     if (links.isNotEmpty()) {
                         links.forEach(callback)
                     } else {
@@ -121,7 +124,7 @@ open class MorenciusExtractor : ExtractorApi() {
                                 type = ExtractorLinkType.M3U8
                             ) {
                                 this.referer = "$embedOrigin/"
-                                this.headers = mapOf("Origin" to embedOrigin)
+                                this.headers = streamHeaders
                                 this.quality = Qualities.Unknown.value
                             }
                         )
@@ -185,12 +188,19 @@ open class VidaraExtractor : ExtractorApi() {
             val json = JSONObject(resText)
             val streamUrl = json.optString("streaming_url")
             if (streamUrl.isNotBlank()) {
-                val links = M3u8Helper.generateM3u8(
-                    source = name,
-                    streamUrl = streamUrl,
-                    referer = "$embedOrigin/",
-                    headers = mapOf("Origin" to embedOrigin)
+                val streamHeaders = mapOf(
+                    "User-Agent" to DEFAULT_USER_AGENT,
+                    "Origin" to embedOrigin,
+                    "Referer" to "$embedOrigin/"
                 )
+                val links = runCatching {
+                    M3u8Helper.generateM3u8(
+                        source = name,
+                        streamUrl = streamUrl,
+                        referer = "$embedOrigin/",
+                        headers = streamHeaders
+                    )
+                }.getOrDefault(emptyList())
                 if (links.isNotEmpty()) {
                     links.forEach(callback)
                 } else {
@@ -202,7 +212,7 @@ open class VidaraExtractor : ExtractorApi() {
                             type = ExtractorLinkType.M3U8
                         ) {
                             this.referer = "$embedOrigin/"
-                            this.headers = mapOf("Origin" to embedOrigin)
+                            this.headers = streamHeaders
                             this.quality = Qualities.Unknown.value
                         }
                     )
@@ -481,19 +491,30 @@ open class YStreamExtractor : ExtractorApi() {
 
             val json = JSONObject(decryptedJson)
             val sources = json.optJSONArray("sources") ?: return
+            val streamHeaders = mapOf(
+                "User-Agent" to DEFAULT_USER_AGENT,
+                "Origin" to embedOrigin,
+                "Referer" to "$embedOrigin/"
+            )
             for (i in 0 until sources.length()) {
                 val s = sources.optJSONObject(i) ?: continue
                 val streamUrl = s.optString("url")
                 if (streamUrl.isNotBlank()) {
-                    val links = M3u8Helper.generateM3u8(
-                        source = name,
-                        streamUrl = streamUrl,
-                        referer = "$embedOrigin/",
-                        headers = mapOf("Origin" to embedOrigin)
-                    )
+                    val links = runCatching {
+                        M3u8Helper.generateM3u8(
+                            source = name,
+                            streamUrl = streamUrl,
+                            referer = "$embedOrigin/",
+                            headers = streamHeaders
+                        )
+                    }.getOrDefault(emptyList())
                     if (links.isNotEmpty()) {
                         links.forEach(callback)
                     } else {
+                        val heightQuality = getQualityFromName(s.optString("label"))
+                            .takeIf { it != Qualities.Unknown.value }
+                            ?: s.optInt("height").takeIf { it > 0 }
+                            ?: Qualities.Unknown.value
                         callback(
                             newExtractorLink(
                                 source = name,
@@ -502,8 +523,8 @@ open class YStreamExtractor : ExtractorApi() {
                                 type = ExtractorLinkType.M3U8
                             ) {
                                 this.referer = "$embedOrigin/"
-                                this.headers = mapOf("Origin" to embedOrigin)
-                                this.quality = Qualities.Unknown.value
+                                this.headers = streamHeaders
+                                this.quality = heightQuality
                             }
                         )
                     }
