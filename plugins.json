@@ -21,10 +21,10 @@
     },
     {
         "iconUrl": "https://avtub.cx/wp-content/uploads/2026/09/favicon.ico",
-        "fileHash": "sha256-59ce6092401e0a4d0c454d40951359352a8494a585a129c5d055c61c68b5f8ac",
+        "fileHash": "sha256-c7ccc3d7071d42c533e34e728d40f226a35f8ca910365e59e296027b0f634dbd",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/dhamarar/cloudrepo",
-        "fileSize": 37668,
+        "fileSize": 39440,
         "status": 2,
         "language": "id",
         "authors": [
@@ -33,7 +33,7 @@
         "tvTypes": [
             "NSFW"
         ],
-        "version": 4,
+        "version": 5,
         "internalName": "Avtub",
         "description": "AVTub - Nonton bokep indo dan video bokeh viral gratis kualitas HD",
         "url": "https://raw.githubusercontent.com/dhamarar/cloudrepo/builds/Avtub.cs3",
