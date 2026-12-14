@@ -49,6 +49,7 @@ object EPornerAyarlar {
         "/cat/4k-porn/japanese/60fps/" to "JAV 4K60",
         "cat/4k-porn/60fps/big-tits/" to "Big Tits 4K60",
         "/cat/4k-porn/indonesia/" to "4K Indo",
+        "/cat/ai/indonesia/?quality=720" to "AI Indo",
         "/cat/ai/" to "AI",
         "/cat/amateur/" to "Amateur",
         "/cat/anal/" to "Anal",
