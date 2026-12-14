@@ -1,6 +1,7 @@
 package com.avtub
 
 import com.fasterxml.jackson.annotation.JsonProperty
+import com.lagradost.api.Log
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
 import org.json.JSONObject
@@ -34,6 +35,11 @@ data class PlaybackResponse(
     @JsonProperty("playback") val playback: PlaybackData? = null
 )
 
+private const val EXTRACTOR_TIMEOUT_SECONDS = 20L
+private const val DEFAULT_USER_AGENT =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+private val ORIGIN_REGEX = Regex("""^(https?://[^/]+)""")
+
 /**
  * Extractor untuk host Vidhide Clone (Morencius / VStream)
  */
@@ -50,50 +56,81 @@ open class MorenciusExtractor : ExtractorApi() {
     ) {
         val cleanUrl = url.trim()
         val ref = referer ?: "https://avtub.cx/"
-        val embedOrigin = Regex("""^(https?://[^/]+)""").find(cleanUrl)?.groupValues?.get(1) ?: mainUrl
-        val res = app.get(cleanUrl, referer = ref).text
+        val embedOrigin = ORIGIN_REGEX.find(cleanUrl)?.groupValues?.get(1) ?: mainUrl
 
-        val unpacked = getAndUnpack(res)
-        val scriptText = "$unpacked\n$res"
+        try {
+            val res = app.get(
+                cleanUrl,
+                referer = ref,
+                headers = mapOf("User-Agent" to DEFAULT_USER_AGENT),
+                timeout = EXTRACTOR_TIMEOUT_SECONDS
+            ).text
 
-        val candidates = mutableListOf<String>()
-        for (key in listOf("hls4", "hls3", "hls2", "file")) {
-            Regex("""["']?$key["']?\s*:\s*["']([^"']+\.m3u8[^"']*)["']""")
+            val unpacked = getAndUnpack(res)
+            val scriptText = "$unpacked\n$res"
+
+            val candidates = mutableListOf<String>()
+            for (key in listOf("hls4", "hls3", "hls2", "file")) {
+                Regex("""["']?$key["']?\s*:\s*["']([^"']+\.m3u8[^"']*)["']""")
+                    .findAll(scriptText)
+                    .forEach { m -> candidates.add(m.groupValues[1]) }
+            }
+            Regex("""["']((?:https?:)?//[^"']+\.m3u8[^"']*|/stream/[^"']+\.m3u8[^"']*)["']""")
                 .findAll(scriptText)
                 .forEach { m -> candidates.add(m.groupValues[1]) }
-        }
-        Regex("""["']((?:https?:)?//[^"']+\.m3u8[^"']*|/stream/[^"']+\.m3u8[^"']*)["']""")
-            .findAll(scriptText)
-            .forEach { m -> candidates.add(m.groupValues[1]) }
 
-        val resolvedUrls = candidates.mapNotNull { raw ->
-            val trimmed = raw.trim().replace("\\/", "/")
-            when {
-                trimmed.startsWith("http://") || trimmed.startsWith("https://") -> trimmed
-                trimmed.startsWith("//") -> "https:$trimmed"
-                trimmed.startsWith("/") -> "$embedOrigin$trimmed"
-                else -> null
-            }
-        }.distinct()
+            val resolvedUrls = candidates.mapNotNull { raw ->
+                val trimmed = raw.trim().replace("\\/", "/")
+                when {
+                    trimmed.startsWith("http://") || trimmed.startsWith("https://") -> trimmed
+                    trimmed.startsWith("//") -> "https:$trimmed"
+                    trimmed.startsWith("/") -> "$embedOrigin$trimmed"
+                    else -> null
+                }
+            }.distinct()
 
-        for (m3u8Url in resolvedUrls) {
-            val playlistRes = runCatching {
-                app.get(
-                    m3u8Url,
-                    referer = "$embedOrigin/",
-                    headers = mapOf("Origin" to embedOrigin)
+            for (m3u8Url in resolvedUrls) {
+                val playlistHeaders = mapOf(
+                    "Origin" to embedOrigin,
+                    "User-Agent" to DEFAULT_USER_AGENT
                 )
-            }.getOrNull() ?: continue
+                val playlistRes = runCatching {
+                    app.get(
+                        m3u8Url,
+                        referer = "$embedOrigin/",
+                        headers = playlistHeaders,
+                        timeout = EXTRACTOR_TIMEOUT_SECONDS
+                    )
+                }.getOrNull() ?: continue
 
-            if (playlistRes.code in 200..299 && playlistRes.text.contains("#EXTM3U")) {
-                M3u8Helper.generateM3u8(
-                    source = name,
-                    streamUrl = m3u8Url,
-                    referer = "$embedOrigin/",
-                    headers = mapOf("Origin" to embedOrigin)
-                ).forEach(callback)
-                return
+                if (playlistRes.code in 200..299 && playlistRes.text.contains("#EXTM3U")) {
+                    val links = M3u8Helper.generateM3u8(
+                        source = name,
+                        streamUrl = m3u8Url,
+                        referer = "$embedOrigin/",
+                        headers = mapOf("Origin" to embedOrigin)
+                    )
+                    if (links.isNotEmpty()) {
+                        links.forEach(callback)
+                    } else {
+                        callback(
+                            newExtractorLink(
+                                source = name,
+                                name = name,
+                                url = m3u8Url,
+                                type = ExtractorLinkType.M3U8
+                            ) {
+                                this.referer = "$embedOrigin/"
+                                this.headers = mapOf("Origin" to embedOrigin)
+                                this.quality = Qualities.Unknown.value
+                            }
+                        )
+                    }
+                    return
+                }
             }
+        } catch (e: Exception) {
+            Log.e("MorenciusExtractor", "Failed for $cleanUrl: ${e.message}")
         }
     }
 }
@@ -104,12 +141,17 @@ class VStreamExtractor : MorenciusExtractor() {
 }
 
 /**
- * Extractor untuk host Vidara (vidara.to / bnvcq8s.com)
+ * Extractor untuk host Vidara (vidara.to / vidara.so / bnvcq8s.com)
  */
 open class VidaraExtractor : ExtractorApi() {
     override val name = "Vidara"
     override val mainUrl = "https://vidara.to"
     override val requiresReferer = true
+
+    companion object {
+        private val FILECODE_REGEX = Regex("""/(?:e|v|d|f)/([a-zA-Z0-9]+)""")
+        private val ROOT_CODE_REGEX = Regex("""^https?://[^/]+/([a-zA-Z0-9]{6,})(?:[?#].*)?$""")
+    }
 
     override suspend fun getUrl(
         url: String,
@@ -118,34 +160,63 @@ open class VidaraExtractor : ExtractorApi() {
         callback: (ExtractorLink) -> Unit
     ) {
         val cleanUrl = url.trim()
-        val embedOrigin = Regex("""^(https?://[^/]+)""").find(cleanUrl)?.groupValues?.get(1) ?: mainUrl
-        val filecode = Regex("""/(?:e|v)/([a-zA-Z0-9]+)""").find(cleanUrl)?.groupValues?.get(1) ?: return
+        val embedOrigin = ORIGIN_REGEX.find(cleanUrl)?.groupValues?.get(1) ?: mainUrl
+        val filecode = FILECODE_REGEX.find(cleanUrl)?.groupValues?.get(1)
+            ?: ROOT_CODE_REGEX.find(cleanUrl)?.groupValues?.get(1)
+            ?: return
 
-        val resText = app.post(
-            "$embedOrigin/api/stream",
-            json = mapOf(
-                "filecode" to filecode,
-                "device" to "desktop",
-                "codecs" to emptyList<String>()
-            ),
-            headers = mapOf(
-                "Referer" to cleanUrl,
-                "Origin" to embedOrigin,
-                "Content-Type" to "application/json"
-            )
-        ).text
+        try {
+            val resText = app.post(
+                "$embedOrigin/api/stream",
+                json = mapOf(
+                    "filecode" to filecode,
+                    "device" to "desktop",
+                    "codecs" to emptyList<String>()
+                ),
+                headers = mapOf(
+                    "Referer" to cleanUrl,
+                    "Origin" to embedOrigin,
+                    "Content-Type" to "application/json",
+                    "User-Agent" to DEFAULT_USER_AGENT
+                ),
+                timeout = EXTRACTOR_TIMEOUT_SECONDS
+            ).text
 
-        val json = JSONObject(resText)
-        val streamUrl = json.optString("streaming_url")
-        if (streamUrl.isNotBlank()) {
-            M3u8Helper.generateM3u8(
-                source = name,
-                streamUrl = streamUrl,
-                referer = "$embedOrigin/",
-                headers = mapOf("Origin" to embedOrigin)
-            ).forEach(callback)
+            val json = JSONObject(resText)
+            val streamUrl = json.optString("streaming_url")
+            if (streamUrl.isNotBlank()) {
+                val links = M3u8Helper.generateM3u8(
+                    source = name,
+                    streamUrl = streamUrl,
+                    referer = "$embedOrigin/",
+                    headers = mapOf("Origin" to embedOrigin)
+                )
+                if (links.isNotEmpty()) {
+                    links.forEach(callback)
+                } else {
+                    callback(
+                        newExtractorLink(
+                            source = name,
+                            name = name,
+                            url = streamUrl,
+                            type = ExtractorLinkType.M3U8
+                        ) {
+                            this.referer = "$embedOrigin/"
+                            this.headers = mapOf("Origin" to embedOrigin)
+                            this.quality = Qualities.Unknown.value
+                        }
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            Log.e("VidaraExtractor", "Failed for $cleanUrl: ${e.message}")
         }
     }
+}
+
+class VidaraSoExtractor : VidaraExtractor() {
+    override val name = "Vidara"
+    override val mainUrl = "https://vidara.so"
 }
 
 /**
@@ -158,61 +229,68 @@ open class YStreamExtractor : ExtractorApi() {
     override val requiresReferer = false
 
     companion object {
+        private const val TAG = "YStreamExtractor"
         private const val BE = 512
         private const val LT = BE - 1
         private const val DR = 2
-        private const val LR = 2654435761L
-        private const val HR = 2246822519L
-        private const val USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        private const val LR = 2654435761L.toInt()
+        private const val HR = 2246822519L.toInt()
+        private const val INIT_0 = 1779033703L.toInt()
+        private const val INIT_1 = 3144134277L.toInt()
+        private const val INIT_2 = 1013904242L.toInt()
+        private const val INIT_3 = 2773480762L.toInt()
+        private const val MAX_POW_ITERATIONS = 5_000_000
 
-        private fun rotl(t: Long, e: Int): Long {
-            val t32 = t and 0xFFFFFFFFL
-            return ((t32 shl e) or (t32 ushr (32 - e))) and 0xFFFFFFFFL
+        private fun rotl(t: Int, e: Int): Int {
+            return (t shl e) or (t ushr (32 - e))
         }
 
-        private fun imul(t: Long, e: Long): Long {
-            return ((t.toInt() * e.toInt()).toLong()) and 0xFFFFFFFFL
-        }
-
-        private fun ye(t: LongArray) {
-            t[0] = (t[0] + t[1]) and 0xFFFFFFFFL
+        private fun ye(t: IntArray) {
+            t[0] = t[0] + t[1]
             t[3] = rotl(t[3] xor t[0], 16)
-            t[2] = (t[2] + t[3]) and 0xFFFFFFFFL
+            t[2] = t[2] + t[3]
             t[1] = rotl(t[1] xor t[2], 12)
-            t[0] = (t[0] + t[1]) and 0xFFFFFFFFL
+            t[0] = t[0] + t[1]
             t[3] = rotl(t[3] xor t[0], 8)
-            t[2] = (t[2] + t[3]) and 0xFFFFFFFFL
+            t[2] = t[2] + t[3]
             t[1] = rotl(t[1] xor t[2], 7)
         }
 
-        private fun gr(t: ByteArray): LongArray {
-            val e = longArrayOf(1779033703L, 3144134277L, 1013904242L, 2773480762L)
-            for (b in t) {
-                val bVal = (b.toInt() and 0xFF).toLong()
-                e[0] = (e[0] + bVal) and 0xFFFFFFFFL
+        private fun grInto(
+            t: ByteArray,
+            len: Int,
+            e: IntArray,
+            r: IntArray,
+            n: IntArray
+        ) {
+            e[0] = INIT_0
+            e[1] = INIT_1
+            e[2] = INIT_2
+            e[3] = INIT_3
+
+            for (i in 0 until len) {
+                e[0] = e[0] + (t[i].toInt() and 0xFF)
                 e[0] = rotl(e[0], 7)
                 ye(e)
             }
             for (i in 0 until 8) {
                 ye(e)
             }
-            val r = LongArray(BE)
             for (i in 0 until BE) {
                 ye(e)
-                r[i] = (e[0] xor e[2]) and 0xFFFFFFFFL
+                r[i] = e[0] xor e[2]
             }
             for (i in 0 until DR) {
                 for (s in 0 until BE) {
-                    val a = (r[s].toInt() and LT)
-                    var c = (r[s] + r[a]) and 0xFFFFFFFFL
+                    val a = r[s] and LT
+                    var c = r[s] + r[a]
                     c = rotl(c, 13)
-                    c = (c xor imul(r[(s + 1) and LT], LR)) and 0xFFFFFFFFL
+                    c = c xor (r[(s + 1) and LT] * LR)
                     r[s] = c
-                    e[0] = (e[0] xor c) and 0xFFFFFFFFL
+                    e[0] = e[0] xor c
                     ye(e)
                 }
             }
-            val n = LongArray(8)
             val o = BE / 8
             for (i in 0 until 8) {
                 ye(e)
@@ -220,19 +298,17 @@ open class YStreamExtractor : ExtractorApi() {
                 val a = i * o
                 for (c in 0 until o) {
                     val d = r[a + c]
-                    s = (s + d) and 0xFFFFFFFFL
+                    s += d
                     s = rotl(s, 5)
-                    s = (s xor imul(d, HR)) and 0xFFFFFFFFL
+                    s = s xor (d * HR)
                 }
-                n[i] = (s xor e[2]) and 0xFFFFFFFFL
+                n[i] = s xor e[2]
             }
-            return n
         }
 
-        private fun wr(t: LongArray): Int {
+        private fun wr(t: IntArray): Int {
             var count = 0
-            for (item in t) {
-                val n = item.toInt()
+            for (n in t) {
                 if (n == 0) {
                     count += 32
                     continue
@@ -242,18 +318,49 @@ open class YStreamExtractor : ExtractorApi() {
             return count
         }
 
+        private fun writeAsciiInt(buf: ByteArray, offset: Int, value: Int): Int {
+            if (value == 0) {
+                buf[offset] = '0'.code.toByte()
+                return offset + 1
+            }
+            var v = value
+            var pos = offset
+            var start = offset
+            while (v > 0) {
+                buf[pos++] = ('0'.code + (v % 10)).toByte()
+                v /= 10
+            }
+            var end = pos - 1
+            while (start < end) {
+                val tmp = buf[start]
+                buf[start] = buf[end]
+                buf[end] = tmp
+                start++
+                end--
+            }
+            return pos
+        }
+
         fun solvePow(nonce: String, difficulty: Int): String {
             if (difficulty <= 0) return "0"
-            val prefix = "$nonce:"
+            val prefixBytes = "$nonce:".toByteArray(Charsets.ISO_8859_1)
+            val buf = ByteArray(prefixBytes.size + 12)
+            System.arraycopy(prefixBytes, 0, buf, 0, prefixBytes.size)
+
+            val e = IntArray(4)
+            val r = IntArray(BE)
+            val n = IntArray(8)
+
             var s = 0
-            while (true) {
-                val input = (prefix + s).toByteArray(Charsets.ISO_8859_1)
-                val d = gr(input)
-                if (wr(d) >= difficulty) {
+            while (s <= MAX_POW_ITERATIONS) {
+                val len = writeAsciiInt(buf, prefixBytes.size, s)
+                grInto(buf, len, e, r, n)
+                if (wr(n) >= difficulty) {
                     return s.toString()
                 }
                 s++
             }
+            return s.toString()
         }
 
         private fun base64UrlDecode(str: String): ByteArray {
@@ -325,52 +432,48 @@ open class YStreamExtractor : ExtractorApi() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
-        val code = Regex("""/(?:e|v|d|download)/([a-zA-Z0-9]+)""").find(url)?.groupValues?.get(1) ?: return
+        val cleanUrl = url.trim()
+        val embedOrigin = ORIGIN_REGEX.find(cleanUrl)?.groupValues?.get(1) ?: mainUrl
+        val code = Regex("""/(?:e|v|d|download)/([a-zA-Z0-9]+)""").find(cleanUrl)?.groupValues?.get(1) ?: return
+
+        val apiHeaders = mapOf(
+            "User-Agent" to DEFAULT_USER_AGENT,
+            "Referer" to "$embedOrigin/v/$code",
+            "Origin" to embedOrigin,
+            "Content-Type" to "application/json"
+        )
 
         try {
             // 1. Minta challenge PoW
-            val capUrl = "$mainUrl/api/videos/$code/captcha"
+            val capUrl = "$embedOrigin/api/videos/$code/captcha"
             val capRes = app.post(
                 capUrl,
                 json = emptyMap<String, String>(),
-                headers = mapOf(
-                    "User-Agent" to USER_AGENT,
-                    "Referer" to "$mainUrl/v/$code",
-                    "Origin" to mainUrl,
-                    "Content-Type" to "application/json"
-                )
+                headers = apiHeaders,
+                timeout = EXTRACTOR_TIMEOUT_SECONDS
             ).parsedSafe<PowChallenge>() ?: return
 
             // 2. Selesaikan PoW
             val solution = solvePow(capRes.powNonce, capRes.powDifficulty)
 
             // 3. Verifikasi token
-            val verifyUrl = "$mainUrl/api/videos/$code/captcha/verify"
+            val verifyUrl = "$embedOrigin/api/videos/$code/captcha/verify"
             val verifyRes = app.post(
                 verifyUrl,
                 json = mapOf("pow_token" to capRes.powToken, "solution" to solution),
-                headers = mapOf(
-                    "User-Agent" to USER_AGENT,
-                    "Referer" to "$mainUrl/v/$code",
-                    "Origin" to mainUrl,
-                    "Content-Type" to "application/json"
-                )
+                headers = apiHeaders,
+                timeout = EXTRACTOR_TIMEOUT_SECONDS
             ).parsedSafe<VerifyResponse>() ?: return
 
             val token = verifyRes.token ?: return
 
             // 4. Ambil playback config terenkripsi
-            val playUrl = "$mainUrl/api/videos/$code/playback"
+            val playUrl = "$embedOrigin/api/videos/$code/playback"
             val playRes = app.post(
                 playUrl,
                 json = mapOf("fingerprint" to emptyMap<String, Any>()),
-                headers = mapOf(
-                    "User-Agent" to USER_AGENT,
-                    "Referer" to "$mainUrl/v/$code",
-                    "Origin" to mainUrl,
-                    "Content-Type" to "application/json",
-                    "X-Captcha-Token" to token
-                )
+                headers = apiHeaders + mapOf("X-Captcha-Token" to token),
+                timeout = EXTRACTOR_TIMEOUT_SECONDS
             ).parsedSafe<PlaybackResponse>() ?: return
 
             val playback = playRes.playback ?: return
@@ -382,16 +485,32 @@ open class YStreamExtractor : ExtractorApi() {
                 val s = sources.optJSONObject(i) ?: continue
                 val streamUrl = s.optString("url")
                 if (streamUrl.isNotBlank()) {
-                    M3u8Helper.generateM3u8(
+                    val links = M3u8Helper.generateM3u8(
                         source = name,
                         streamUrl = streamUrl,
-                        referer = "$mainUrl/",
-                        headers = mapOf("Origin" to mainUrl)
-                    ).forEach(callback)
+                        referer = "$embedOrigin/",
+                        headers = mapOf("Origin" to embedOrigin)
+                    )
+                    if (links.isNotEmpty()) {
+                        links.forEach(callback)
+                    } else {
+                        callback(
+                            newExtractorLink(
+                                source = name,
+                                name = name,
+                                url = streamUrl,
+                                type = ExtractorLinkType.M3U8
+                            ) {
+                                this.referer = "$embedOrigin/"
+                                this.headers = mapOf("Origin" to embedOrigin)
+                                this.quality = Qualities.Unknown.value
+                            }
+                        )
+                    }
                 }
             }
-        } catch (_: Exception) {
-            // Ignore error
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed for $cleanUrl: ${e.message}")
         }
     }
 }

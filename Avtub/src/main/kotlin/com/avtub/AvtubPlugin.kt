@@ -11,6 +11,7 @@ class AvtubPlugin : Plugin() {
         registerExtractorAPI(MorenciusExtractor())
         registerExtractorAPI(VStreamExtractor())
         registerExtractorAPI(VidaraExtractor())
+        registerExtractorAPI(VidaraSoExtractor())
         registerExtractorAPI(YStreamExtractor())
     }
 }
