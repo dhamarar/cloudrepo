@@ -20,6 +20,26 @@
         "name": "Allpornstream"
     },
     {
+        "iconUrl": "https://asupan.my/apple-touch-icon.png",
+        "fileHash": "sha256-4ec1fcac55eca5722eb194a727f1c2a2242624bcf0317da7349e1527018d206c",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/dhamarar/cloudrepo",
+        "fileSize": 73861,
+        "status": 2,
+        "language": "id",
+        "authors": [
+            "dhamarar"
+        ],
+        "tvTypes": [
+            "NSFW"
+        ],
+        "version": 1,
+        "internalName": "Asupan",
+        "description": "Asupan Viral Indo - Streaming video bokep indo dan viral terbaru kualitas HD",
+        "url": "https://raw.githubusercontent.com/dhamarar/cloudrepo/builds/Asupan.cs3",
+        "name": "Asupan"
+    },
+    {
         "iconUrl": "https://avtub.cx/wp-content/uploads/2026/09/favicon.ico",
         "fileHash": "sha256-c7ccc3d7071d42c533e34e728d40f226a35f8ca910365e59e296027b0f634dbd",
         "apiVersion": 1,
