@@ -265,10 +265,10 @@
     },
     {
         "iconUrl": "https://mitaku.net/wp-content/uploads/2020/05/cropped-Mitaku-Logo-1-192x192.jpg",
-        "fileHash": "sha256-a012cc65063dcffa93ed2d63ade466bc0af964365da02a365ed0e1c3215cae14",
+        "fileHash": "sha256-24e206014618474671a96fd22520d32636987a8dbddb20a36a99d8ae3c5d41bc",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/dhamarar/cloudrepo",
-        "fileSize": 57590,
+        "fileSize": 79433,
         "status": 2,
         "language": "en",
         "authors": [
@@ -277,7 +277,7 @@
         "tvTypes": [
             "NSFW"
         ],
-        "version": 1,
+        "version": 2,
         "internalName": "Mitaku",
         "description": "Mitaku - Ero Cosplay Online Video",
         "url": "https://raw.githubusercontent.com/dhamarar/cloudrepo/builds/Mitaku.cs3",
