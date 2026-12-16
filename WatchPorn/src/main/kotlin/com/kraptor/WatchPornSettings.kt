@@ -27,6 +27,7 @@ object WatchPornSettings {
     const val KEY_STUDIOS_GROUP_ENABLED = "${PREFS_PREFIX}studios_group_enabled"
 
     val defaultHighlights = listOf(
+        "/latest-updates/" to "New Videos",
         "/top-rated/" to "Top Rated",
         "/most-popular/" to "Most Popular"
     )
