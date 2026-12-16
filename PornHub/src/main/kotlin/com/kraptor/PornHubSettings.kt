@@ -10,6 +10,7 @@ import android.text.InputType
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -28,6 +29,7 @@ object PornHubSettings {
     const val KEY_PASS = "password"
     const val KEY_COOKIES = "cookies"
     const val KEY_USER_AGENT = "user_agent"
+    const val KEY_SHOW_CARD_DURATION = "show_card_duration"
 
     const val DEFAULT_USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -73,6 +75,15 @@ object PornHubSettings {
                 ?.putString(KEY_USER_AGENT, ua.trim())
                 ?.apply()
         }
+    }
+
+    fun isShowCardDuration(context: Context? = null): Boolean =
+        prefs(context)?.getBoolean(KEY_SHOW_CARD_DURATION, true) ?: true
+
+    fun setShowCardDuration(context: Context? = null, enabled: Boolean) {
+        prefs(context)?.edit()
+            ?.putBoolean(KEY_SHOW_CARD_DURATION, enabled)
+            ?.apply()
     }
 
     fun clearAuth(context: Context? = null) {
@@ -211,7 +222,17 @@ class PornHubSettingsDialog(
             textSize = 11f
         })
         val passEdit = createEditText("Password", PornHubSettings.getPassword(activity), isPassword = true)
-        root.addView(passEdit, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dpToPx(16) })
+        root.addView(passEdit, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dpToPx(12) })
+
+        val durationCheck = CheckBox(activity).apply {
+            text = "Tampilkan durasi video di judul card"
+            isChecked = PornHubSettings.isShowCardDuration(activity)
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            buttonTintList = android.content.res.ColorStateList.valueOf(Color.parseColor(colorAccent))
+            isFocusable = true
+        }
+        root.addView(durationCheck, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dpToPx(14) })
 
         val btnLogin = Button(activity).apply {
             text = "Login via WebView"
@@ -253,6 +274,7 @@ class PornHubSettingsDialog(
             val user = userEdit.text.toString().trim()
             val pass = passEdit.text.toString()
             PornHubSettings.saveCredentials(activity, user, pass)
+            PornHubSettings.setShowCardDuration(activity, durationCheck.isChecked)
         }
 
         btnLogin.setOnClickListener {

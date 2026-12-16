@@ -18,6 +18,7 @@ import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import org.mozilla.javascript.Context
 import org.mozilla.javascript.Scriptable
+import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.sqrt
 
@@ -50,6 +51,7 @@ class PornHub : MainAPI() {
     private var feedsLastPageUrls: Set<String> = emptySet()
     @Volatile
     private var feedsServerPage: Int = 1
+    private val feedsSeenUrls = ConcurrentHashMap.newKeySet<String>()
 
     private fun currentUserAgent(): String =
         PornHubSettings.getUserAgent()
@@ -72,6 +74,7 @@ class PornHub : MainAPI() {
         merged["hasVisited"] = "1"
         merged["accessAgeDisclaimerPH"] = "1"
         merged["accessPH"] = "1"
+        merged["age_verified"] = "1"
         runtimeCookies.forEach { (k, v) ->
             if (k.isNotBlank() && v.isNotBlank()) {
                 merged[k] = v
@@ -82,6 +85,8 @@ class PornHub : MainAPI() {
                 merged[k] = v
             }
         }
+        // Selalu paksa tampilan desktop agar selector dan pagination konsisten
+        merged["platform"] = "pc"
         return merged
     }
 
@@ -90,6 +95,7 @@ class PornHub : MainAPI() {
         val hasSavedAuth = PornHubSettings.hasLoggedInCookie()
         cookies.forEach { (k, v) ->
             if (k.isBlank() || v.isBlank()) return@forEach
+            if (k.equals("platform", ignoreCase = true)) return@forEach
             if (hasSavedAuth && (k == "il" || k == "__l" || k == "__s")) return@forEach
             runtimeCookies[k] = v
         }
@@ -105,6 +111,7 @@ class PornHub : MainAPI() {
         feedsPage1Urls = emptySet()
         feedsLastPageUrls = emptySet()
         feedsServerPage = 1
+        feedsSeenUrls.clear()
     }
 
     fun invalidateSessionCache() {
@@ -419,15 +426,47 @@ class PornHub : MainAPI() {
 
         val requestUrl = withPageParam(request.data, page)
         val document = fetch(requestUrl).document
-        val home = document.select("div.gridWrapper li.pcVideoListItem, li.pcVideoListItem")
+        val home = selectVideoCards(document)
             .mapNotNull { it.toMainPageResult() }
-            .distinctBy { it.url }
+            .distinctBy { videoKeyOrUrl(it.url) }
 
         val hasNext = home.isNotEmpty() &&
             (document.selectFirst("div.pagination3") == null ||
-                document.selectFirst("div.pagination3 li.page_next a") != null)
+                findNextPageHref(document, page) != null)
 
         return newHomePageResponse(HomePageList(request.name, home, true), hasNext = hasNext)
+    }
+
+    private fun videoKeyOrUrl(url: String): String {
+        val m = Regex("""[?&]viewkey=([A-Za-z0-9_-]+)""").find(url)
+        return m?.groupValues?.getOrNull(1) ?: url
+    }
+
+    private fun selectVideoCards(root: Element): List<Element> {
+        val desktop = root.select("div.gridWrapper li.pcVideoListItem, li.pcVideoListItem, li.videoblock")
+        if (desktop.isNotEmpty()) return desktop
+        return root.select("div.videoWrapper, div.js-video-element, li.videoBox")
+    }
+
+    private fun findNextPageHref(doc: Document, currentPage: Int): String? {
+        val explicitNext = doc.selectFirst("div.pagination3 li.page_next a, div.pagination3 .page_next a")
+            ?.attr("href")
+            ?.takeIf { it.isNotBlank() && !it.equals("#") }
+        if (explicitNext != null) return explicitNext
+
+        val targetPage = currentPage + 1
+        return doc.select("div.pagination3 a[href]")
+            .firstNotNullOfOrNull { a ->
+                val href = a.attr("href").takeIf { it.isNotBlank() && !it.equals("#") } ?: return@firstNotNullOfOrNull null
+                val p = Regex("""[?&]page=(\d+)""").find(href)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                if (p != null && p == targetPage) href else null
+            }
+            ?: doc.select("div.pagination3 a[href]")
+                .firstNotNullOfOrNull { a ->
+                    val href = a.attr("href").takeIf { it.isNotBlank() && !it.equals("#") } ?: return@firstNotNullOfOrNull null
+                    val p = Regex("""[?&]page=(\d+)""").find(href)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                    if (p != null && p > currentPage) href else null
+                }
     }
 
     private fun withPageParam(url: String, page: Int, sent: Boolean = false): String {
@@ -505,12 +544,14 @@ class PornHub : MainAPI() {
     }
 
     private fun inspectMoreDataButton(doc: Document): Boolean {
-        val btn = doc.selectFirst("#moreDataBtnStream, #moreDataBtn, .moreDataBtnStream, .moreDataBtn, [onclick*=loadMoreData]")
+        val btn = doc.selectFirst("#moreDataBtnStream, #moreDataBtn, .moreDataBtnStream, .moreDataBtn, [onclick*=loadMoreData], .js-moreDataBtn")
             ?: return false
 
         val styleAttr = btn.attr("style").lowercase()
         val isHidden = styleAttr.replace(" ", "").contains("display:none") || btn.hasClass("displayNone")
-        feedsSentTab = btn.hasClass("sentTabContent")
+        if (btn.hasClass("sentTabContent")) {
+            feedsSentTab = true
+        }
 
         val onclick = btn.attr("onclick")
         val callMatch = Regex("""loadMoreData(?:Stream)?\s*\(([^)]*)\)""").find(onclick)
@@ -518,13 +559,10 @@ class PornHub : MainAPI() {
             val args = callMatch.groupValues[1]
                 .split(",")
                 .map { it.trim().trim('\'', '"') }
-            args.getOrNull(0)
-                ?.takeIf { it.isNotBlank() && !it.equals("this", ignoreCase = true) }
+            args.firstOrNull { it.startsWith("/") || it.startsWith("http", ignoreCase = true) || it.startsWith("?") }
                 ?.let { feedsAjaxUrl = fixUrl(it) }
-            args.getOrNull(1)
-                ?.toIntOrNull()
-                ?.takeIf { it > 0 }
-                ?.let { feedsMaxPage = it }
+            val intArgs = args.mapNotNull { it.toIntOrNull() }.filter { it > 0 }
+            intArgs.firstOrNull { it > 1 }?.let { feedsMaxPage = it }
             args.firstOrNull { it.equals("GET", ignoreCase = true) || it.equals("POST", ignoreCase = true) }
                 ?.let { feedsAjaxMethod = it.uppercase() }
         }
@@ -535,7 +573,7 @@ class PornHub : MainAPI() {
                 ?.let { feedsAjaxUrl = fixUrl(it) }
         }
         if (feedsMaxPage == null) {
-            btn.attr("data-maxpage").toIntOrNull()?.takeIf { it > 0 }?.let { feedsMaxPage = it }
+            btn.attr("data-maxpage").toIntOrNull()?.takeIf { it > 1 }?.let { feedsMaxPage = it }
         }
         btn.attr("data-method")
             .takeIf { it.equals("GET", ignoreCase = true) || it.equals("POST", ignoreCase = true) }
@@ -547,6 +585,64 @@ class PornHub : MainAPI() {
         return !isHidden
     }
 
+    private suspend fun bootstrapFeedsPage1(feedsBaseUrl: String): Triple<List<SearchResponse>, Boolean, Boolean> {
+        resetFeedsPaginationState()
+        val response = fetch(feedsBaseUrl, referer = "$mainUrl/")
+        val html = response.text
+        if (!response.url.contains("/feeds", ignoreCase = true) || isPornHubLoggedOut(html)) {
+            throw ErrorLoadingException("Sesi login PornHub tidak aktif atau kedaluwarsa. Buka Settings plugin -> Login via WebView.")
+        }
+
+        val document = Jsoup.parse(html, mainUrl)
+        feedsLiuId = Regex("""\bliuIdOrNull\s*=\s*['"]([^'"]+)['"]""").find(html)?.groupValues?.getOrNull(1)
+        val hasVisibleMoreBtn = inspectMoreDataButton(document)
+        feedsNextPageHref = findNextPageHref(document, 1)
+
+        val items = extractFeedItems(document)
+        val keys = items.map { videoKeyOrUrl(it.url) }.toSet()
+        feedsPage1Urls = keys
+        feedsLastPageUrls = keys
+        feedsSeenUrls.addAll(keys)
+        feedsServerPage = 1
+
+        val hasPaginationDiv = document.selectFirst("div.pagination3") != null
+        val hasNext = items.isNotEmpty() && when {
+            feedsNextPageHref != null -> true
+            feedsAjaxUrl != null -> hasVisibleMoreBtn && (feedsMaxPage == null || feedsMaxPage!! > 1)
+            hasPaginationDiv -> false
+            else -> true
+        }
+        return Triple(items, hasNext, hasPaginationDiv)
+    }
+
+    private suspend fun fetchFeedsPageCandidate(
+        url: String,
+        method: String,
+        useAjaxHeaders: Boolean,
+        referer: String,
+        targetPage: Int
+    ): FeedsParsedPayload {
+        val headers = if (useAjaxHeaders) buildFeedsAjaxHeaders() else emptyMap()
+        val resp = if (method.equals("POST", ignoreCase = true)) {
+            fetchPost(
+                url = url,
+                referer = referer,
+                data = mapOf("page" to targetPage.toString()),
+                extraHeaders = headers
+            )
+        } else {
+            fetch(url, referer = referer, extraHeaders = headers)
+        }
+        val parsed = parseFeedsPayload(resp.text)
+        if (parsed.isRefresh || (parsed.isFullDoc && (!resp.url.contains("/feeds", ignoreCase = true) || isPornHubLoggedOut(resp.text)))) {
+            throw ErrorLoadingException("Sesi login PornHub kedaluwarsa. Buka Settings plugin -> Login via WebView.")
+        }
+        return parsed
+    }
+
+    private fun hasUnseenFeedItems(payload: FeedsParsedPayload): Boolean =
+        payload.items.any { videoKeyOrUrl(it.url) !in feedsSeenUrls }
+
     private suspend fun getFeedsMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         if (!PornHubSettings.hasAnyCookie()) {
             return newHomePageResponse(HomePageList(request.name, emptyList(), true), hasNext = false)
@@ -554,30 +650,15 @@ class PornHub : MainAPI() {
 
         val feedsBaseUrl = "${mainUrl}/feeds?section=videos"
         if (page <= 1) {
-            resetFeedsPaginationState()
-            val response = fetch(feedsBaseUrl, referer = "$mainUrl/")
-            val html = response.text
-            if (!response.url.contains("/feeds", ignoreCase = true) || isPornHubLoggedOut(html)) {
-                throw ErrorLoadingException("Sesi login PornHub tidak aktif atau kedaluwarsa. Buka Settings plugin -> Login via WebView.")
-            }
-
-            val document = Jsoup.parse(html, mainUrl)
-            feedsLiuId = Regex("""\bliuIdOrNull\s*=\s*['"]([^'"]+)['"]""").find(html)?.groupValues?.getOrNull(1)
-            val hasVisibleMoreBtn = inspectMoreDataButton(document)
-            feedsNextPageHref = document.selectFirst("div.pagination3 li.page_next a")?.attr("href")?.takeIf { it.isNotBlank() }
-
-            val items = extractFeedItems(document)
-            val urls = items.map { it.url }.toSet()
-            feedsPage1Urls = urls
-            feedsLastPageUrls = urls
-            feedsServerPage = 1
-
-            val hasNext = items.isNotEmpty() && when {
-                feedsAjaxUrl != null -> hasVisibleMoreBtn && (feedsMaxPage == null || feedsMaxPage!! > 1)
-                document.selectFirst("div.pagination3") != null -> feedsNextPageHref != null
-                else -> true
-            }
+            val (items, hasNext, _) = bootstrapFeedsPage1(feedsBaseUrl)
             return newHomePageResponse(HomePageList(request.name, items, true), hasNext = hasNext)
+        }
+
+        if (feedsPage1Urls.isEmpty()) {
+            val (_, page1HasNext, _) = bootstrapFeedsPage1(feedsBaseUrl)
+            if (!page1HasNext) {
+                return newHomePageResponse(HomePageList(request.name, emptyList(), true), hasNext = false)
+            }
         }
 
         if (feedsMaxPage != null && feedsServerPage >= feedsMaxPage!!) {
@@ -592,80 +673,54 @@ class PornHub : MainAPI() {
                 break
             }
 
-            var parsed: FeedsParsedPayload
-            if (feedsAjaxUrl != null) {
-                val pagedUrl = buildString {
-                    append(withPageParam(feedsAjaxUrl!!, targetPage, feedsSentTab))
-                }
-                val ajaxHeaders = buildFeedsAjaxHeaders()
-                val resp = if (feedsAjaxMethod == "GET") {
-                    fetch(pagedUrl, referer = feedsBaseUrl, extraHeaders = ajaxHeaders)
+            val candidates = buildList {
+                val primaryUrl = feedsAjaxUrl
+                if (primaryUrl != null) {
+                    val primaryMethod = feedsAjaxMethod
+                    val altMethod = if (primaryMethod == "GET") "POST" else "GET"
+                    add(Triple(withPageParam(primaryUrl, targetPage, feedsSentTab), primaryMethod, true))
+                    if (feedsSentTab) {
+                        add(Triple(withPageParam(primaryUrl, targetPage, false), primaryMethod, true))
+                    }
+                    add(Triple(withPageParam(primaryUrl, targetPage, feedsSentTab), altMethod, true))
+                    if (!feedsNextPageHref.isNullOrBlank()) {
+                        add(Triple(fixUrl(feedsNextPageHref!!), "GET", false))
+                    }
+                    add(Triple(withPageParam(feedsBaseUrl, targetPage), "GET", false))
                 } else {
-                    fetchPost(pagedUrl, referer = feedsBaseUrl, extraHeaders = ajaxHeaders)
-                }
-                parsed = parseFeedsPayload(resp.text)
-
-                if (parsed.isRefresh) {
-                    throw ErrorLoadingException("Sesi login PornHub kedaluwarsa. Buka Settings plugin -> Login via WebView.")
-                }
-
-                // Jika AJAX POST mengembalikan halaman 1 yang sama atau kosong saat GET halaman penuh tersedia, coba GET
-                val returnedUrls = parsed.items.map { it.url }.toSet()
-                if (parsed.isFullDoc && (returnedUrls == feedsPage1Urls || !resp.url.contains("/feeds", ignoreCase = true))) {
-                    val getResp = fetch(withPageParam(feedsBaseUrl, targetPage), referer = feedsBaseUrl)
-                    if (!getResp.url.contains("/feeds", ignoreCase = true) || isPornHubLoggedOut(getResp.text)) {
-                        throw ErrorLoadingException("Sesi login PornHub kedaluwarsa. Buka Settings plugin -> Login via WebView.")
+                    if (!feedsNextPageHref.isNullOrBlank()) {
+                        add(Triple(fixUrl(feedsNextPageHref!!), "GET", false))
                     }
-                    parsed = parseFeedsPayload(getResp.text)
-                } else if (parsed.isEmpty && page == 2 && feedsMaxPage == null) {
-                    val getResp = fetch(withPageParam(feedsBaseUrl, targetPage), referer = feedsBaseUrl)
-                    if (getResp.url.contains("/feeds", ignoreCase = true) && !isPornHubLoggedOut(getResp.text)) {
-                        val getParsed = parseFeedsPayload(getResp.text)
-                        val getUrls = getParsed.items.map { it.url }.toSet()
-                        if (getParsed.items.isNotEmpty() && getUrls != feedsPage1Urls) {
-                            feedsAjaxUrl = null
-                            parsed = getParsed
-                        }
-                    }
+                    add(Triple(withPageParam(feedsBaseUrl, targetPage), "GET", false))
+                    add(Triple(withPageParam(feedsBaseUrl, targetPage), "POST", true))
+                    add(Triple(withPageParam(feedsBaseUrl, targetPage, true), "POST", true))
                 }
-            } else {
-                val getUrl = if (page == 2 && !feedsNextPageHref.isNullOrBlank()) {
-                    fixUrl(feedsNextPageHref!!)
-                } else {
-                    withPageParam(feedsBaseUrl, targetPage)
-                }
-                val getResp = fetch(getUrl, referer = feedsBaseUrl)
-                if (!getResp.url.contains("/feeds", ignoreCase = true) || isPornHubLoggedOut(getResp.text)) {
-                    throw ErrorLoadingException("Sesi login PornHub kedaluwarsa. Buka Settings plugin -> Login via WebView.")
-                }
-                parsed = parseFeedsPayload(getResp.text)
+            }.distinct()
 
-                // Jika GET ?page=N mengembalikan item halaman 1 (diabaikan server), fallback ke AJAX POST seperti loadMoreDataStream
-                val returnedUrls = parsed.items.map { it.url }.toSet()
-                if (parsed.items.isNotEmpty() && returnedUrls == feedsPage1Urls) {
-                    val postUrl = withPageParam(feedsBaseUrl, targetPage)
-                    val postResp = fetchPost(postUrl, referer = feedsBaseUrl, extraHeaders = buildFeedsAjaxHeaders())
-                    val postParsed = parseFeedsPayload(postResp.text)
-                    if (postParsed.isRefresh) {
-                        throw ErrorLoadingException("Sesi login PornHub kedaluwarsa. Buka Settings plugin -> Login via WebView.")
-                    }
-                    val postUrls = postParsed.items.map { it.url }.toSet()
-                    if (postParsed.items.isNotEmpty() && postUrls != feedsPage1Urls) {
+            var chosen: FeedsParsedPayload? = null
+            for ((candUrl, candMethod, useAjax) in candidates) {
+                val attempt = try {
+                    fetchFeedsPageCandidate(candUrl, candMethod, useAjax, feedsBaseUrl, targetPage)
+                } catch (e: ErrorLoadingException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w("PornHub", "Feeds candidate failed ($candMethod $candUrl): ${e.message}")
+                    continue
+                }
+                if (!attempt.isEmpty && attempt.items.isNotEmpty() && hasUnseenFeedItems(attempt)) {
+                    chosen = attempt
+                    if (useAjax && feedsAjaxUrl == null) {
                         feedsAjaxUrl = feedsBaseUrl
-                        feedsAjaxMethod = "POST"
-                        parsed = postParsed
-                    } else if (postParsed.isEmpty) {
-                        parsed = postParsed
-                    } else {
-                        return newHomePageResponse(HomePageList(request.name, emptyList(), true), hasNext = false)
+                        feedsAjaxMethod = candMethod
                     }
+                    break
+                }
+                if (chosen == null && !attempt.isEmpty) {
+                    chosen = attempt
                 }
             }
 
-            if (parsed.isRefresh) {
-                throw ErrorLoadingException("Sesi login PornHub kedaluwarsa. Buka Settings plugin -> Login via WebView.")
-            }
-
+            val parsed = chosen ?: return newHomePageResponse(HomePageList(request.name, emptyList(), true), hasNext = false)
             if (parsed.isEmpty || parsed.items.isEmpty()) {
                 if (feedsMaxPage != null && targetPage < feedsMaxPage!!) {
                     targetPage++
@@ -674,24 +729,31 @@ class PornHub : MainAPI() {
                 return newHomePageResponse(HomePageList(request.name, emptyList(), true), hasNext = false)
             }
 
-            val rawUrls = parsed.items.map { it.url }.toSet()
-            if (rawUrls == feedsPage1Urls || rawUrls == feedsLastPageUrls) {
-                return newHomePageResponse(HomePageList(request.name, emptyList(), true), hasNext = false)
-            }
-
-            val newItems = parsed.items.filterNot { it.url in feedsLastPageUrls || it.url in feedsPage1Urls }
+            val newItems = parsed.items.filter { videoKeyOrUrl(it.url) !in feedsSeenUrls }
             if (newItems.isEmpty()) {
+                if (feedsMaxPage != null && targetPage < feedsMaxPage!!) {
+                    targetPage++
+                    continue
+                }
                 return newHomePageResponse(HomePageList(request.name, emptyList(), true), hasNext = false)
             }
 
+            val rawKeys = parsed.items.map { videoKeyOrUrl(it.url) }.toSet()
             feedsServerPage = targetPage
-            feedsLastPageUrls = rawUrls
-            feedsNextPageHref = parsed.doc?.selectFirst("div.pagination3 li.page_next a")?.attr("href")?.takeIf { it.isNotBlank() }
+            feedsLastPageUrls = rawKeys
+            feedsSeenUrls.addAll(newItems.map { videoKeyOrUrl(it.url) })
+
+            val docHasMoreBtn = parsed.doc?.let { inspectMoreDataButton(it) }
+            val nextHref = parsed.doc?.let { findNextPageHref(it, targetPage) }
+            feedsNextPageHref = nextHref
 
             val hasNext = when {
                 feedsMaxPage != null -> targetPage < feedsMaxPage!!
                 parsed.jsonHasMore != null -> parsed.jsonHasMore!!
-                parsed.isFullDoc && parsed.doc?.selectFirst("div.pagination3") != null -> feedsNextPageHref != null
+                nextHref != null -> true
+                docHasMoreBtn == false && parsed.doc?.selectFirst("div.pagination3") == null &&
+                    parsed.doc?.selectFirst("#moreDataBtnStream, #moreDataBtn, .moreDataBtnStream, .moreDataBtn") != null -> false
+                parsed.isFullDoc && parsed.doc?.selectFirst("div.pagination3") != null -> false
                 else -> true
             }
             return newHomePageResponse(HomePageList(request.name, newItems, true), hasNext = hasNext)
@@ -702,19 +764,122 @@ class PornHub : MainAPI() {
 
     private fun extractFeedItems(doc: Document): List<SearchResponse> {
         val container = doc.selectFirst("#moreData, #singleFeedSection, div.feedWrapper, div.gridWrapper") ?: doc
-        val listItems = container.select("li.pcVideoListItem, li.videoblock")
-        val feedSections = container.select(".feedItemSection:has(a[href*='view_video.php'])")
-            .filter { section -> section.selectFirst("li.pcVideoListItem, li.videoblock") == null }
-        val elements = (listItems + feedSections).ifEmpty {
-            doc.select("li.pcVideoListItem, li.videoblock")
+        val cardItems = selectVideoCards(container)
+        val feedSections = container.select(".feedItemSection:has(a[href*='view_video.php'], a[href*='viewkey='])")
+            .filter { section -> selectVideoCards(section).isEmpty() }
+        val elements = (cardItems + feedSections).ifEmpty {
+            selectVideoCards(doc)
         }
         return elements
             .mapNotNull { it.toMainPageResult() }
-            .distinctBy { it.url }
+            .distinctBy { videoKeyOrUrl(it.url) }
+    }
+
+    private fun isInvalidCardTitle(raw: String?): Boolean {
+        val text = raw?.trim() ?: return true
+        if (text.isBlank()) return true
+        val lower = text.lowercase()
+        if (lower in setOf(
+                "video thumbnail",
+                "thumbnail",
+                "video",
+                "preview",
+                "image",
+                "watch video",
+                "video duration",
+                "hd",
+                "4k",
+                "vr",
+                "sd"
+            )
+        ) {
+            return true
+        }
+        if (Regex("""^\d{1,3}:\d{2}(?::\d{2})?$""").matches(text)) return true
+        if (Regex("""^\d+(?:[.,]\d+)?\s*[kmb]?\s*(?:views?|%)?$""", RegexOption.IGNORE_CASE).matches(text)) return true
+        return false
+    }
+
+    private fun cleanCandidateTitle(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val cleaned = Jsoup.parse(raw).text().replace(Regex("""\s+"""), " ").trim()
+        return cleaned.takeUnless { isInvalidCardTitle(it) }
+    }
+
+    private fun extractCardTitle(card: Element, thumbImg: Element?): String? {
+        val explicitTitleSelectors = listOf(
+            "span.title a",
+            ".title a",
+            "a.thumbnailTitle",
+            ".vidTitleWrapper a",
+            ".feedVideoTitle a",
+            "a.feedVideoTitle",
+            ".feedItemTitle a",
+            ".videoTitle a",
+            "a.videoTitle",
+            ".titleWrapper a",
+            "h2 a",
+            "h3 a"
+        ).joinToString(", ")
+
+        card.select(explicitTitleSelectors).forEach { el ->
+            cleanCandidateTitle(el.attr("title"))?.let { return it }
+            cleanCandidateTitle(el.attr("data-title"))?.let { return it }
+            cleanCandidateTitle(el.text())?.let { return it }
+        }
+
+        val videoLinks = card.select("a[href*='view_video.php'], a[href*='viewkey=']")
+        videoLinks.forEach { a ->
+            cleanCandidateTitle(a.attr("title"))?.let { return it }
+            cleanCandidateTitle(a.attr("data-title"))?.let { return it }
+        }
+        videoLinks.filter { it.selectFirst("img") == null }.forEach { a ->
+            cleanCandidateTitle(a.text())?.let { return it }
+        }
+
+        val containerTitleSelectors = "span.title, .title, .vidTitleWrapper, .feedVideoTitle, .feedItemTitle, .videoTitle, .feedTitle"
+        card.select(containerTitleSelectors).forEach { el ->
+            cleanCandidateTitle(el.text())?.let { return it }
+        }
+
+        val moreActionRaw = card.selectFirst("[data-more-action]")?.attr("data-more-action")
+        if (!moreActionRaw.isNullOrBlank()) {
+            val fromJson = runCatching { JSONObject(moreActionRaw).optString("videoTitle") }.getOrNull()
+            cleanCandidateTitle(fromJson)?.let { return it }
+        }
+
+        cleanCandidateTitle(thumbImg?.attr("title"))?.let { return it }
+        cleanCandidateTitle(thumbImg?.attr("alt"))?.let { return it }
+
+        videoLinks.forEach { a ->
+            cleanCandidateTitle(a.text())?.let { return it }
+        }
+        return null
+    }
+
+    private fun extractCardDuration(card: Element): String? {
+        val durRegex = Regex("""\b(\d{1,3}:\d{2}(?::\d{2})?)\b""")
+        val candidates = card.select("var.duration, .duration span.time, .duration, span.time")
+        for (el in candidates) {
+            val match = durRegex.find(el.text())
+            if (match != null) return match.groupValues[1]
+        }
+        return null
+    }
+
+    private fun extractCardQuality(card: Element): SearchQuality? {
+        val badgesText = card.select("span.hd-thumbnail, .hd-thumbnail, .hdVideoIcon, .marker-overlays, .thumbOverlay")
+            .joinToString(" ") { it.text() }
+            .uppercase()
+        return when {
+            badgesText.contains("4K") || badgesText.contains("UHD") -> SearchQuality.FourK
+            badgesText.contains("HD") -> SearchQuality.HD
+            else -> null
+        }
     }
 
     private fun Element.toMainPageResult(): SearchResponse? {
-        if (this.hasClass("js_promoItem") || this.hasClass("emptyBlockSpace")) return null
+        if (this.hasClass("js_promoItem") || this.hasClass("emptyBlockSpace") || this.hasClass("alpha")) return null
         val link = this.selectFirst("a[href*='view_video.php']")
             ?: this.selectFirst("a[href*='viewkey=']")
             ?: return null
@@ -724,26 +889,30 @@ class PornHub : MainAPI() {
             ?: this.selectFirst("div.phimage img")
             ?: this.selectFirst("img:not(.avatar)")
 
-        val rawTitle = link.attr("title").ifBlank { null }
-            ?: link.attr("data-title").ifBlank { null }
-            ?: this.selectFirst("span.title a, .title a, a.thumbnailTitle")?.text()?.ifBlank { null }
-            ?: thumbImg?.attr("alt")?.ifBlank { null }
-            ?: link.text().ifBlank { null }
-            ?: return null
-        val title = Jsoup.parse(rawTitle).text().trim()
-        if (title.isBlank()) return null
+        val title = extractCardTitle(this, thumbImg) ?: return null
+        val duration = extractCardDuration(this)
+        val displayTitle = if (duration != null && PornHubSettings.isShowCardDuration()) {
+            "[$duration] $title"
+        } else {
+            title
+        }
+        val cardQuality = extractCardQuality(this)
 
         val posterUrl = listOf(
             thumbImg?.attr("data-src"),
             thumbImg?.attr("data-mediumthumb"),
             thumbImg?.attr("data-thumb_url"),
+            thumbImg?.attr("data-path"),
             thumbImg?.attr("data-image"),
-            thumbImg?.attr("src")
+            thumbImg?.attr("data-poster"),
+            thumbImg?.attr("src"),
+            link.attr("data-poster")
         ).firstOrNull { !it.isNullOrBlank() && !it.startsWith("data:", ignoreCase = true) }
             ?.let { fixUrlNull(it) }
 
-        return newMovieSearchResponse(title, href, TvType.NSFW) {
+        return newMovieSearchResponse(displayTitle, href, TvType.NSFW) {
             this.posterUrl = posterUrl
+            this.quality = cardQuality
             this.posterHeaders = mapOf(
                 "Referer" to "$mainUrl/",
                 "User-Agent" to currentUserAgent()
@@ -752,14 +921,29 @@ class PornHub : MainAPI() {
     }
 
     override suspend fun search(query: String, page: Int): SearchResponseList {
-        val document = fetch("${mainUrl}/video/search?search=$query&page=$page").document
-        val aramaCevap = document.select("div.gridWrapper li.pcVideoListItem, li.pcVideoListItem")
+        val encodedQuery = URLEncoder.encode(query.trim(), "UTF-8")
+        val document = fetch("${mainUrl}/video/search?search=$encodedQuery&page=$page").document
+        val aramaCevap = selectVideoCards(document)
             .mapNotNull { it.toMainPageResult() }
-            .distinctBy { it.url }
-        return newSearchResponseList(aramaCevap, hasNext = aramaCevap.isNotEmpty())
+            .distinctBy { videoKeyOrUrl(it.url) }
+        val hasNext = aramaCevap.isNotEmpty() &&
+            (document.selectFirst("div.pagination3") == null ||
+                findNextPageHref(document, page) != null)
+        return newSearchResponseList(aramaCevap, hasNext = hasNext)
     }
 
     override suspend fun quickSearch(query: String): List<SearchResponse>? = search(query, 1).items
+
+    private fun parseDurationToMinutes(raw: String?): Int? {
+        val text = raw?.trim()?.takeIf { it.isNotBlank() } ?: return null
+        val parts = text.split(":").mapNotNull { it.trim().toIntOrNull() }
+        return when (parts.size) {
+            3 -> parts[0] * 60 + parts[1]
+            2 -> parts[0]
+            1 -> parts[0]
+            else -> null
+        }
+    }
 
     override suspend fun load(url: String): LoadResponse? {
         val parts = url.split("kraptor")
@@ -778,35 +962,13 @@ class PornHub : MainAPI() {
         val rawDesc = document.selectFirst("meta[property=og:description]")?.attr("content")?.trim()
         val aciklama = rawDesc?.let { Jsoup.parse(it).text() }
         val etiketler = document.select("div.tagsWrapper a").map { it.text().trim() }.filter { it.isNotBlank() }
-        val sure = document.selectFirst("var.duration")?.text()?.split(":")?.first()?.trim()?.toIntOrNull()
+        val sure = parseDurationToMinutes(document.selectFirst("var.duration")?.text())
 
-        val recommendations = document.select("li.pcVideoListItem").mapNotNull { oge ->
-            val link = oge.selectFirst("a.thumbnailTitle") ?: oge.selectFirst("a[href*='view_video.php']")
-            val href = link?.attr("href") ?: return@mapNotNull null
-
-            val resim = oge.selectFirst("img")
-            val rawRecTitle = link.attr("title").ifBlank { null }
-                ?: link.attr("data-title").ifBlank { null }
-                ?: resim?.attr("alt")?.ifBlank { null }
-                ?: return@mapNotNull null
-
-            if (rawRecTitle.matches(Regex("""\d+:\d+"""))) return@mapNotNull null
-
-            val recposter = resim?.attr("data-mediumthumb")?.takeIf { it.isNotBlank() }
-                ?: resim?.attr("data-thumb_url")?.takeIf { it.isNotBlank() }
-                ?: resim?.attr("src")
-
-            if (recposter.isNullOrBlank() || recposter.contains("data:image")) return@mapNotNull null
-
-            val recTitle = Jsoup.parse(rawRecTitle).text().trim()
-            newMovieSearchResponse(recTitle, fixUrl(href), TvType.NSFW) {
-                this.posterUrl = fixUrlNull(recposter)
-                this.posterHeaders = mapOf(
-                    "Referer" to "$mainUrl/",
-                    "User-Agent" to currentUserAgent()
-                )
-            }
-        }
+        val currentKey = videoKeyOrUrl(videourl)
+        val recommendations = selectVideoCards(document)
+            .mapNotNull { it.toMainPageResult() }
+            .filterNot { videoKeyOrUrl(it.url) == currentKey }
+            .distinctBy { videoKeyOrUrl(it.url) }
 
         val aktorler = document.select("a.pstar-list-btn").map {
             Actor(it.text().trim(), it.selectFirst("img.avatar")?.attr("src"))

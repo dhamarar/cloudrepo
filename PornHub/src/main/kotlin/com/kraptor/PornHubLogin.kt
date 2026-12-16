@@ -102,11 +102,14 @@ private fun clearWebViewCookiesForPornHub(extraOrigin: String? = null) {
 private fun readMergedWebViewCookies(extraOrigin: String? = null): String {
     val cookieManager = CookieManager.getInstance()
     val merged = LinkedHashMap<String, String>()
-    val origins = (listOf(PORNHUB_APEX_URL, PORNHUB_BASE_URL, PORNHUB_MOBILE_URL) + listOfNotNull(extraOrigin)).distinct()
+    val origins = (listOf(PORNHUB_APEX_URL, PORNHUB_BASE_URL) + listOfNotNull(
+        extraOrigin?.takeUnless { it.contains("://m.", ignoreCase = true) }
+    )).distinct()
     for (domainUrl in origins) {
         val raw = cookieManager.getCookie(domainUrl).orEmpty()
         merged.putAll(parseCookieString(raw))
     }
+    merged["platform"] = "pc"
     return merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
 }
 
@@ -129,7 +132,10 @@ fun clearPornHubCookie(context: Context? = PornHubPlugin.appContextOrNull()) {
 
 private fun saveWebViewSession(context: Context, cookie: String, userAgent: String?) {
     if (cookie.isNotBlank()) {
-        PornHubSettings.saveCookie(context, cookie)
+        val sanitized = parseCookieString(cookie).apply {
+            this["platform"] = "pc"
+        }.entries.joinToString("; ") { "${it.key}=${it.value}" }
+        PornHubSettings.saveCookie(context, sanitized)
     }
     if (!userAgent.isNullOrBlank()) {
         PornHubSettings.saveUserAgent(context, userAgent)
@@ -138,7 +144,7 @@ private fun saveWebViewSession(context: Context, cookie: String, userAgent: Stri
         val cookieManager = CookieManager.getInstance()
         cookie.split(";").forEach { part ->
             val trimmed = part.trim()
-            if (trimmed.isNotEmpty()) {
+            if (trimmed.isNotEmpty() && !trimmed.startsWith("platform=", ignoreCase = true)) {
                 cookieManager.setCookie(PORNHUB_BASE_URL, trimmed)
             }
         }
