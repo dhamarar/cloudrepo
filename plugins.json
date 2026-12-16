@@ -264,6 +264,26 @@
         "name": "MilfNut"
     },
     {
+        "iconUrl": "https://mitaku.net/wp-content/uploads/2020/05/cropped-Mitaku-Logo-1-192x192.jpg",
+        "fileHash": "sha256-a012cc65063dcffa93ed2d63ade466bc0af964365da02a365ed0e1c3215cae14",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/dhamarar/cloudrepo",
+        "fileSize": 57590,
+        "status": 2,
+        "language": "en",
+        "authors": [
+            "CloudX"
+        ],
+        "tvTypes": [
+            "NSFW"
+        ],
+        "version": 1,
+        "internalName": "Mitaku",
+        "description": "Mitaku - Ero Cosplay Online Video",
+        "url": "https://raw.githubusercontent.com/dhamarar/cloudrepo/builds/Mitaku.cs3",
+        "name": "Mitaku"
+    },
+    {
         "fileHash": "sha256-f942b4716887f3ce7bd68d877266d32729472d1325c77264696d9f61213fee25",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/dhamarar/cloudrepo",
