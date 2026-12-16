@@ -324,6 +324,18 @@ open class ByseSayeveumExtractor : ExtractorApi() {
 
             var emitted = false
             for ((streamUrl, meta) in uniqueSources) {
+                val proxyEmitted = emitProxiedVariants(
+                    masterUrl = streamUrl,
+                    fallbackMeta = meta,
+                    embedOrigin = embedOrigin,
+                    streamHeaders = streamHeaders,
+                    callback = callback
+                )
+                if (proxyEmitted) {
+                    emitted = true
+                    continue
+                }
+
                 val generated = runCatching {
                     M3u8Helper.generateM3u8(
                         source = name,
@@ -361,6 +373,84 @@ open class ByseSayeveumExtractor : ExtractorApi() {
         }.onFailure { e ->
             Log.e(TAG, "Ekstraksi Byse gagal untuk $cleanUrl: ${e.message}")
         }.getOrDefault(false)
+    }
+
+    private suspend fun emitProxiedVariants(
+        masterUrl: String,
+        fallbackMeta: Pair<String, Int>,
+        embedOrigin: String,
+        streamHeaders: Map<String, String>,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val masterText = runCatching {
+            app.get(
+                url = masterUrl,
+                referer = "$embedOrigin/",
+                headers = streamHeaders,
+                timeout = TIMEOUT_SECONDS
+            ).text
+        }.getOrNull()?.takeIf { it.contains("#EXTM3U") } ?: return false
+
+        val base = java.net.URL(masterUrl)
+        val lines = masterText.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        val resRegex = Regex("""RESOLUTION=\d+x(\d+)""", RegexOption.IGNORE_CASE)
+
+        val variants = mutableListOf<Pair<Int, String>>()
+        var pendingHeight: Int? = null
+
+        for (line in lines) {
+            if (line.startsWith("#EXT-X-STREAM-INF:", ignoreCase = true)) {
+                pendingHeight = resRegex.find(line)?.groupValues?.get(1)?.toIntOrNull()
+                    ?: Qualities.Unknown.value
+            } else if (line.startsWith("#")) {
+                if (line.startsWith("#EXT-X-I-FRAME-STREAM-INF:", ignoreCase = true)) {
+                    pendingHeight = null
+                }
+            } else if (pendingHeight != null) {
+                val resolved = runCatching { java.net.URL(base, line).toString() }.getOrDefault(line)
+                variants.add(pendingHeight to resolved)
+                pendingHeight = null
+            }
+        }
+
+        if (variants.isEmpty()) {
+            // Playlist langsung (bukan master) -> proksikan langsung jika berisi segmen
+            if (!masterText.contains("#EXTINF:", ignoreCase = true)) return false
+            val proxyUrl = MitakuByseProxy.registerVariant(masterUrl, streamHeaders) ?: return false
+            val (label, height) = fallbackMeta
+            val q = getQualityFromName(label).takeIf { it != Qualities.Unknown.value }
+                ?: height.takeIf { it > 0 }
+                ?: Qualities.Unknown.value
+            callback(
+                newExtractorLink(
+                    source = name,
+                    name = name,
+                    url = proxyUrl,
+                    type = ExtractorLinkType.M3U8
+                ) {
+                    this.quality = q
+                }
+            )
+            return true
+        }
+
+        var any = false
+        for ((height, variantUrl) in variants.distinctBy { it.second }) {
+            val proxyUrl = MitakuByseProxy.registerVariant(variantUrl, streamHeaders) ?: continue
+            val qualityVal = if (height > 0) height else Qualities.Unknown.value
+            callback(
+                newExtractorLink(
+                    source = name,
+                    name = name,
+                    url = proxyUrl,
+                    type = ExtractorLinkType.M3U8
+                ) {
+                    this.quality = qualityVal
+                }
+            )
+            any = true
+        }
+        return any
     }
 }
 
