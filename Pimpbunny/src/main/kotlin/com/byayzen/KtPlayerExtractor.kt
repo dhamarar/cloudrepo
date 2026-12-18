@@ -10,10 +10,14 @@ import com.lagradost.cloudstream3.network.WebViewResolver
 import com.lagradost.cloudstream3.utils.AppUtils
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
+import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.getQualityFromName
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import okhttp3.Interceptor
 import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+import org.jsoup.Jsoup
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
@@ -33,7 +37,7 @@ object KtPlayerExtractor {
     private val FLASHVARS = Regex("""(video_(?:alt_)?url\d*(?:_text)?)\s*:\s*(['"])(.*?)\2""")
     private val LICENSE   = Regex("""license_code\s*:\s*(['"])([^'"]*)\1""")
     private val SLOT_KEY  = Regex("""^video_(?:alt_)?url\d*$""")
-    private val MEDIA_URL = Regex("""/get_file/|remote_control\.php|\.(?:mp4|m4v|mov|mkv|webm|m3u8|mpd)(?:[/?#&]|$)""", RegexOption.IGNORE_CASE)
+    private val MEDIA_URL = Regex("""/get_file/|/get_video/|remote_control\.php|\.(?:mp4|m4v|mov|mkv|webm|m3u8|mpd)(?:[/?#&]|$)""", RegexOption.IGNORE_CASE)
     private val ANY_URL   = Regex("""^https?://""")
     private val NEVER     = Regex("""(?!)""")
 
@@ -43,6 +47,29 @@ object KtPlayerExtractor {
         (function () {
             try {
                 var out = [];
+                var islands = document.querySelectorAll('astro-island[props]');
+                for (var j = 0; j < islands.length; j++) {
+                    try {
+                        var rawProps = islands[j].getAttribute('props');
+                        if (!rawProps || rawProps.indexOf('sources') === -1) continue;
+                        var p = JSON.parse(rawProps);
+                        var sourcesWrap = p && p.sources;
+                        var sources = Array.isArray(sourcesWrap) && sourcesWrap.length === 2 && sourcesWrap[0] === 1 ? sourcesWrap[1] : sourcesWrap;
+                        if (Array.isArray(sources)) {
+                            for (var s = 0; s < sources.length; s++) {
+                                var itemWrap = sources[s];
+                                var item = Array.isArray(itemWrap) && itemWrap.length === 2 && itemWrap[0] === 0 ? itemWrap[1] : itemWrap;
+                                if (!item) continue;
+                                var srcVal = Array.isArray(item.src) && item.src.length === 2 ? item.src[1] : item.src;
+                                var nameVal = Array.isArray(item.name) && item.name.length === 2 ? item.name[1] : item.name;
+                                var qualVal = Array.isArray(item.quality) && item.quality.length === 2 ? item.quality[1] : item.quality;
+                                if (typeof srcVal === 'string' && srcVal.indexOf('http') === 0) {
+                                    out.push({ key: 'astro_' + (nameVal || s), url: srcVal, label: nameVal || qualVal || null });
+                                }
+                            }
+                        }
+                    } catch (ignored) {}
+                }
                 if (typeof flashvars !== 'undefined' && flashvars) {
                     for (var k in flashvars) {
                         if (!/^video_(alt_)?url\d*${'$'}/.test(k)) continue;
@@ -51,10 +78,12 @@ object KtPlayerExtractor {
                         out.push({ key: k, url: v, label: flashvars[k + '_text'] || null });
                     }
                 }
-                var players = document.getElementsByTagName('video');
-                for (var i = 0; i < players.length; i++) {
-                    var src = players[i].currentSrc || players[i].src || '';
-                    if (src.indexOf('http') === 0) out.push({ key: 'video_element', url: src, label: null });
+                if (!out.length) {
+                    var players = document.getElementsByTagName('video');
+                    for (var i = 0; i < players.length; i++) {
+                        var src = players[i].currentSrc || players[i].src || '';
+                        if (src.indexOf('http') === 0) out.push({ key: 'video_element', url: src, label: null });
+                    }
                 }
                 return out.length ? JSON.stringify(out) : null;
             } catch (e) {
@@ -76,12 +105,12 @@ object KtPlayerExtractor {
         interceptor: Interceptor? = null,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val slots  = slotsFrom(pageHtml)
+        val slots  = slotsFrom(pageHtml, mainUrl)
         val direct = slots.filter { isPlayable(it.url) }
 
         Log.d(TAG, "$sourceName slots = ${slots.map { "${it.key}=${it.label}" }}, playable = ${direct.size}")
 
-        // Resolve /get_file/ 302 redirects via OkHttp+BunnyShieldKiller so ExoPlayer streams directly from st*.pimpbunny.com
+        // Resolve /get_file/ & /get_video/ 302 redirects via OkHttp+BunnyShieldKiller so ExoPlayer streams directly from CDN
         val resolvedDirect = if (direct.isNotEmpty()) {
             resolveDirectSlots(direct, mainUrl, pageUrl, cookieHeaders, interceptor)
         } else {
@@ -130,7 +159,7 @@ object KtPlayerExtractor {
             }
         }
             .distinctBy { it.first.directUrl }
-            .sortedByDescending { getQualityFromName(it.first.slot.label) }
+            .sortedByDescending { resolveQuality(it.first.slot.label, it.first.directUrl) }
 
         if (finalLinks.isEmpty()) {
             Log.d(TAG, "$sourceName no playable url for $pageUrl, rejected ${slots.size} slot(s)")
@@ -143,6 +172,7 @@ object KtPlayerExtractor {
             } else {
                 ExtractorLinkType.VIDEO
             }
+            val qualityValue = resolveQuality(media.slot.label, media.directUrl)
             callback.invoke(
                 newExtractorLink(
                     source = sourceName,
@@ -150,7 +180,7 @@ object KtPlayerExtractor {
                     url    = media.directUrl,
                     type   = linkType,
                     initializer = {
-                        this.quality = getQualityFromName(media.slot.label)
+                        this.quality = qualityValue
                         this.referer = if (media.isCdn) "$mainUrl/" else pageUrl
                         this.headers = headers
                     }
@@ -170,7 +200,9 @@ object KtPlayerExtractor {
         interceptor: Interceptor?
     ): List<FinalMedia> {
         return slots.distinctBy { it.url }.amap { slot ->
-            if (!slot.url.contains("/get_file/", ignoreCase = true)) {
+            val needsRedirectCheck = slot.url.contains("/get_file/", ignoreCase = true) ||
+                slot.url.contains("/get_video/", ignoreCase = true)
+            if (!needsRedirectCheck) {
                 return@amap FinalMedia(slot, slot.url, isCdn = slot.url.contains("remote_control.php", ignoreCase = true))
             }
 
@@ -197,7 +229,13 @@ object KtPlayerExtractor {
                         } else {
                             "${mainUrl.removeSuffix("/")}/${location.removePrefix("/")}"
                         }
-                        FinalMedia(slot, abs, isCdn = !hostOf(abs).equals(hostOf(mainUrl), ignoreCase = true))
+                        val isSameOrigin = hostOf(abs).equals(hostOf(mainUrl), ignoreCase = true)
+                        if (isSameOrigin && !isPlayable(abs)) {
+                            Log.d(TAG, "Slot ${slot.label ?: slot.key} redirected to non-media $abs, skipping")
+                            null
+                        } else {
+                            FinalMedia(slot, abs, isCdn = !isSameOrigin)
+                        }
                     }
                     code in 200..299 -> FinalMedia(slot, slot.url, isCdn = false)
                     else -> {
@@ -212,7 +250,10 @@ object KtPlayerExtractor {
         }.filterNotNull()
     }
 
-    private fun slotsFrom(html: String): List<KtPlayerSlot> {
+    private fun slotsFrom(html: String, mainUrl: String): List<KtPlayerSlot> {
+        val astroSlots = astroSlotsFrom(html, mainUrl)
+        if (astroSlots.isNotEmpty()) return astroSlots
+
         val vars = LinkedHashMap<String, String>()
         FLASHVARS.findAll(html).forEach { match ->
             vars.getOrPut(match.groupValues[1]) { match.groupValues[3].trim() }
@@ -226,6 +267,99 @@ object KtPlayerExtractor {
                 val real = deobfuscate(url, license) ?: return@mapNotNull null
                 KtPlayerSlot(key, real, vars["${key}_text"]?.ifEmpty { null })
             }
+    }
+
+    private fun astroSlotsFrom(html: String, mainUrl: String): List<KtPlayerSlot> {
+        if (!html.contains("astro-island", ignoreCase = true) || !html.contains("sources", ignoreCase = true)) {
+            return emptyList()
+        }
+        return runCatching {
+            val doc = Jsoup.parse(html)
+            val islands = doc.select("astro-island[props]")
+            val result = mutableListOf<KtPlayerSlot>()
+
+            for (island in islands) {
+                val componentUrl = island.attr("component-url")
+                val opts = island.attr("opts")
+                val rawProps = island.attr("props")
+                if (rawProps.isBlank()) continue
+                val isPlayerIsland = componentUrl.contains("OpenPlayer", ignoreCase = true) ||
+                    opts.contains("OpenPlayer", ignoreCase = true) ||
+                    rawProps.contains("\"sources\"")
+                if (!isPlayerIsland) continue
+
+                val props = JSONObject(rawProps)
+                val sourcesNode = unwrapAstroValue(props.opt("sources")) as? JSONArray
+                if (sourcesNode != null) {
+                    for (i in 0 until sourcesNode.length()) {
+                        val item = unwrapAstroValue(sourcesNode.opt(i)) as? JSONObject ?: continue
+                        val rawSrc = (unwrapAstroValue(item.opt("src")) as? String)?.trim().orEmpty()
+                        if (rawSrc.isEmpty()) continue
+                        val absSrc = normalizeUrl(rawSrc, mainUrl) ?: continue
+                        val nameLabel = (unwrapAstroValue(item.opt("name")) as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                        val qualityLabel = (unwrapAstroValue(item.opt("quality")) as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                        val label = nameLabel ?: qualityLabel
+                        result += KtPlayerSlot(
+                            key = "astro_${label ?: i}",
+                            url = absSrc,
+                            label = label
+                        )
+                    }
+                }
+
+                if (result.isEmpty()) {
+                    val initialSrc = (unwrapAstroValue(props.opt("initialSource")) as? String)?.trim().orEmpty()
+                    val absInitial = normalizeUrl(initialSrc, mainUrl)
+                    if (absInitial != null) {
+                        val inferred = Regex("""(\d{3,4}p)""", RegexOption.IGNORE_CASE)
+                            .find(absInitial)?.groupValues?.get(1)
+                        result += KtPlayerSlot("astro_initial", absInitial, inferred)
+                    }
+                }
+            }
+            result
+        }.getOrElse {
+            Log.d(TAG, "Failed parsing astro-island sources: ${it.message}")
+            emptyList()
+        }
+    }
+
+    private fun unwrapAstroValue(value: Any?): Any? {
+        if (value !is JSONArray || value.length() != 2) return value
+        val tag = (value.opt(0) as? Number)?.toInt() ?: return value
+        return when (tag) {
+            0 -> unwrapAstroValue(value.opt(1))
+            1 -> (value.opt(1) as? JSONArray) ?: value
+            else -> value
+        }
+    }
+
+    private fun normalizeUrl(rawUrl: String, mainUrl: String): String? {
+        val u = rawUrl.trim()
+        if (u.isEmpty()) return null
+        return when {
+            u.startsWith("http://", ignoreCase = true) || u.startsWith("https://", ignoreCase = true) -> u
+            u.startsWith("//") -> "https:$u"
+            u.startsWith("/") -> "${mainUrl.removeSuffix("/")}$u"
+            else -> null
+        }
+    }
+
+    private fun resolveQuality(label: String?, url: String): Int {
+        val candidate = label?.takeIf { it.isNotBlank() }
+            ?: Regex("""(\d{3,4}p)""", RegexOption.IGNORE_CASE).find(url)?.groupValues?.get(1)
+        val q = getQualityFromName(candidate)
+        if (q != Qualities.Unknown.value) return q
+        val combined = "${candidate.orEmpty()} $url".lowercase()
+        return when {
+            combined.contains("2160") || combined.contains("4k") -> Qualities.P2160.value
+            combined.contains("1440") || combined.contains("2k") -> Qualities.P1440.value
+            combined.contains("1080") -> Qualities.P1080.value
+            combined.contains("720") -> Qualities.P720.value
+            combined.contains("480") -> Qualities.P480.value
+            combined.contains("360") -> Qualities.P360.value
+            else -> Qualities.Unknown.value
+        }
     }
 
     private fun deobfuscate(url: String, license: String?): String? {
@@ -386,7 +520,10 @@ object KtPlayerExtractor {
         url.startsWith("http") && MEDIA_URL.containsMatchIn(url)
 
     private fun isFreshMedia(url: String, siteHost: String, stale: Set<String>): Boolean =
-        url !in stale && isPlayable(url) && isSameSite(url, siteHost)
+        url !in stale &&
+            !url.contains("_preview.mp4", ignoreCase = true) &&
+            isPlayable(url) &&
+            isSameSite(url, siteHost)
 
     private fun hostOf(url: String): String =
         url.substringAfter("://").substringBefore("/").substringBefore(":").removePrefix("www.").lowercase()

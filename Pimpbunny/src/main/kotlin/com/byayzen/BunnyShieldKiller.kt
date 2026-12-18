@@ -24,7 +24,7 @@ class BunnyShieldKiller : Interceptor {
         private val NEVER = Regex(".^")
         private val ANY_URL = Regex(".")
         private val NON_HTML_PATH = Regex(
-            """/get_file/|\.(?:mp4|m4v|mov|mkv|webm|m3u8|mpd|jpg|jpeg|png|webp|gif|svg|css|js|woff2?)(?:$|\?)""",
+            """/get_file/|/get_video/|\.(?:mp4|m4v|mov|mkv|webm|m3u8|mpd|jpg|jpeg|png|webp|gif|svg|css|js|woff2?)(?:$|\?)""",
             RegexOption.IGNORE_CASE
         )
 
@@ -197,6 +197,7 @@ class BunnyShieldKiller : Interceptor {
     private fun withBrowserHeaders(request: Request): Request {
         val url = request.url.toString()
         val isMedia = request.url.encodedPath.contains("/get_file/") ||
+            request.url.encodedPath.contains("/get_video/") ||
             request.header("Sec-Fetch-Dest").equals("video", ignoreCase = true)
 
         val b = request.newBuilder()
