@@ -3,10 +3,17 @@
 package com.kraptor
 
 import com.lagradost.api.Log
-import org.jsoup.nodes.Element
 import com.lagradost.cloudstream3.*
-import com.lagradost.cloudstream3.utils.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
+import com.lagradost.cloudstream3.utils.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import org.jsoup.nodes.Document
+import org.jsoup.nodes.Element
+import java.net.URLEncoder
+import java.util.concurrent.atomic.AtomicBoolean
 
 class HQPorner : MainAPI() {
     override var mainUrl              = "https://hqporner.com"
@@ -15,6 +22,17 @@ class HQPorner : MainAPI() {
     override var lang                 = "en"
     override val hasQuickSearch       = false
     override val supportedTypes       = setOf(TvType.NSFW)
+
+    companion object {
+        private const val TAG = "HQPorner"
+        private val ALTPLAYER_REGEX = Regex(
+            """/blocks/(?:alt|native)player\.php\?i=((?:https?:)?//[^'"\s<>]+)"""
+        )
+        private val MYDADDY_URL_REGEX = Regex(
+            """(?:https?:)?//mydaddy\.cc/video/[a-zA-Z0-9_-]+/?"""
+        )
+        private val CANT_FIND_REGEX = Regex("""can'?t\s*find|cannot\s*find""", RegexOption.IGNORE_CASE)
+    }
 
     override val mainPage = mainPageOf(
         "${mainUrl}/top"                           to "All time best porn",
@@ -87,69 +105,145 @@ class HQPorner : MainAPI() {
     )
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val document = app.get("${request.data}/$page", referer = "$mainUrl/").document
-        val home     = document.select("div.page-content div.row section.box.feature:has(span.icon)").mapNotNull { it.toMainPageResult() }
+        val base = request.data.trimEnd('/')
+        val url = if (page <= 1) base else "$base/$page"
+        val document = HQPornerAuth.getWithCloudflare(url, referer = "$mainUrl/").document
+        val posterHeaders = HQPornerAuth.buildHeaders(referer = "$mainUrl/")
+        val home = parseCards(document, posterHeaders)
 
-        return newHomePageResponse(HomePageList(request.name, home, true))
+        return newHomePageResponse(
+            list = HomePageList(
+                name = request.name,
+                list = home,
+                isHorizontalImages = true
+            ),
+            hasNext = home.isNotEmpty()
+        )
     }
 
-    private fun Element.toMainPageResult(): SearchResponse? {
-        val ftitle  = this.selectFirst("img")?.attr("alt") ?: return null
-        val title     = ftitle.replaceFirstChar { it.uppercase() }
-        val href      = fixUrlNull(this.selectFirst("a")?.attr("href")) ?: return null
-        val src       = this.selectFirst("img")?.attr("src") ?: return null
-        val posterUrl = if (src.startsWith("//")) "https:$src" else src
+    private fun parseCards(document: Document, posterHeaders: Map<String, String>): List<SearchResponse> {
+        val primary = document.select("div.page-content div.row section.box.feature:has(span.icon)")
+        val cards = if (primary.isNotEmpty()) {
+            primary
+        } else {
+            document.select("div.page-content div.row div.6u:has(a[href*=/hdporn/]), div.page-content section.box.feature:has(a[href*=/hdporn/])")
+        }
+        return cards.mapNotNull { it.toMainPageResult(posterHeaders) }.distinctBy { it.url }
+    }
 
-        return newMovieSearchResponse(title, "${href}kraptor$posterUrl", TvType.NSFW) {
+    private fun Element.toMainPageResult(posterHeaders: Map<String, String>): SearchResponse? {
+        val titleAnchor = selectFirst("h3.meta-data-title a[href]")
+        val videoAnchor = selectFirst("a[href*=/hdporn/]") ?: titleAnchor ?: selectFirst("a[href]")
+        val rawHref = titleAnchor?.attr("href")?.takeIf { it.isNotBlank() }
+            ?: videoAnchor?.attr("href")?.takeIf { it.isNotBlank() }
+            ?: return null
+        val href = fixUrlNull(rawHref) ?: return null
+        if (!href.startsWith(mainUrl, ignoreCase = true) && !href.contains("hqporner.com", ignoreCase = true)) {
+            return null
+        }
+
+        val rawTitle = selectFirst("img")?.attr("alt")?.trim()?.takeIf { it.isNotBlank() }
+            ?: titleAnchor?.text()?.trim()?.takeIf { it.isNotBlank() }
+            ?: videoAnchor?.attr("title")?.trim()?.takeIf { it.isNotBlank() }
+            ?: return null
+        val title = rawTitle.replaceFirstChar { it.uppercase() }
+
+        val img = selectFirst("img")
+        val rawSrc = img?.let { el ->
+            el.attr("data-src").takeIf { it.isNotBlank() }
+                ?: el.attr("data-original").takeIf { it.isNotBlank() }
+                ?: el.attr("data-lazy-src").takeIf { it.isNotBlank() }
+                ?: el.attr("src").takeIf { it.isNotBlank() && !it.startsWith("data:") }
+        }
+        val posterUrl = rawSrc?.let { fixUrlNull(it) }
+        val encodedUrl = if (!posterUrl.isNullOrBlank()) "${href}kraptor$posterUrl" else href
+
+        return newMovieSearchResponse(title, encodedUrl, TvType.NSFW) {
             this.posterUrl = posterUrl
-            this.posterHeaders = mapOf("Referer" to "$mainUrl/")
+            this.posterHeaders = posterHeaders
         }
     }
 
-    override suspend fun search(query: String, page: Int): SearchResponseList {
-        val document = app.get("${mainUrl}/?q=${query}&p=$page", referer = "${mainUrl}/").document
+    override suspend fun search(query: String): List<SearchResponse> = search(query, 1).items
 
-        val aramaCevap = document.select("div.page-content div.row section.box.feature:has(span.icon)").mapNotNull { it.toMainPageResult() }
-        return newSearchResponseList(aramaCevap, hasNext = true)
+    override suspend fun search(query: String, page: Int): SearchResponseList {
+        val trimmed = query.trim()
+        if (trimmed.isBlank()) return newSearchResponseList(emptyList(), hasNext = false)
+
+        val encoded = withContext(Dispatchers.IO) { URLEncoder.encode(trimmed, "UTF-8") }
+        val url = if (page <= 1) "$mainUrl/?q=$encoded" else "$mainUrl/?q=$encoded&p=$page"
+        val document = HQPornerAuth.getWithCloudflare(url, referer = "$mainUrl/").document
+
+        val headingText = document.selectFirst("h1")?.text().orEmpty()
+        if (CANT_FIND_REGEX.containsMatchIn(headingText)) {
+            return newSearchResponseList(emptyList(), hasNext = false)
+        }
+
+        val posterHeaders = HQPornerAuth.buildHeaders(referer = "$mainUrl/")
+        val results = parseCards(document, posterHeaders)
+        return newSearchResponseList(results, hasNext = results.isNotEmpty())
     }
 
-    override suspend fun quickSearch(query: String): List<SearchResponse>? = search(query)
+    override suspend fun quickSearch(query: String): List<SearchResponse>? = search(query, 1).items
 
     override suspend fun load(url: String): LoadResponse? {
-        val split = url.split("kraptor")
-        Log.d("kraptor_$name", "split = $split")
-        val currentUrl = split[0].trim()
-        val poster = split[1].trim()
-        val document = app.get(currentUrl, referer = "$mainUrl/").document
+        val split = url.split("kraptor", limit = 2)
+        val currentUrl = fixUrlNull(split.getOrNull(0)?.trim()) ?: return null
+        val storedPoster = split.getOrNull(1)?.trim()?.takeIf { it.isNotBlank() && it != "null" }
 
-        val title           = document.selectFirst("h1")?.text()?.trim() ?: return null
-        val description     = document.selectFirst("meta[name=description]")?.attr("content")?.trim()
-        val year            = document.selectFirst("div.extra span.C a")?.text()?.trim()?.toIntOrNull()
-        val tags            = document.select("section h3 + p a").map { it.text() }
-        val score           = document.selectFirst("span.dt_rating_vgs")?.text()?.trim()
-        val duration        = document.selectFirst("li.icon.fa-clock-o")
-            ?.text()
-            ?.let { text ->
-                val parts = text.split(" ")
-                var totalMinutes = 0
-                parts.forEach { part ->
-                    when {
-                        part.endsWith("h") -> totalMinutes += part.removeSuffix("h").toIntOrNull()?.times(60) ?: 0
-                        part.endsWith("m") -> totalMinutes += part.removeSuffix("m").toIntOrNull() ?: 0
-                    }
+        val document = HQPornerAuth.getWithCloudflare(currentUrl, referer = "$mainUrl/").document
+        val posterHeaders = HQPornerAuth.buildHeaders(referer = "$mainUrl/")
+
+        val title = document.selectFirst("h1.main-h1")?.text()?.trim()?.takeIf { it.isNotBlank() }
+            ?: document.selectFirst("h1")?.text()?.trim()?.takeIf { it.isNotBlank() }
+            ?: return null
+
+        val poster = storedPoster
+            ?: fixUrlNull(document.selectFirst("meta[property=og:image]")?.attr("content"))
+            ?: fixUrlNull(document.selectFirst("video")?.attr("poster"))
+
+        val description = document.selectFirst("meta[name=description]")?.attr("content")?.trim()
+        val year = document.selectFirst("div.extra span.C a")?.text()?.trim()?.toIntOrNull()
+        val tags = (document.select("section h3 + p a") +
+            document.select("a.tag-link") +
+            document.select("a[href*=/category/]"))
+            .mapNotNull { it.text().trim().takeIf { t -> t.isNotBlank() } }
+            .distinct()
+        val score = document.selectFirst("span.dt_rating_vgs")?.text()?.trim()
+
+        val durationText = (document.selectFirst("li.icon.fa-clock-o")
+            ?: document.selectFirst("li.fa-clock-o"))?.text()
+        val duration = durationText?.let { text ->
+            var totalMinutes = 0
+            var seconds = 0
+            text.trim().split(Regex("\\s+")).forEach { part ->
+                when {
+                    part.endsWith("h") -> totalMinutes += part.removeSuffix("h").toIntOrNull()?.times(60) ?: 0
+                    part.endsWith("m") -> totalMinutes += part.removeSuffix("m").toIntOrNull() ?: 0
+                    part.endsWith("s") -> seconds += part.removeSuffix("s").toIntOrNull() ?: 0
                 }
-                totalMinutes
             }
+            if (totalMinutes == 0 && seconds > 0) 1 else totalMinutes.takeIf { it > 0 }
+        }
 
-        val recommendations = document.select("div.\\34 u section").mapNotNull { it.toMainPageResult() }
-        val actors          = document.select("li.icon.fa-star-o a").map { Actor(it.text()) }
+        val recommendations = document.select("div.\\34 u section, div.page-content div.row section.box.feature:has(span.icon)")
+            .mapNotNull { it.toMainPageResult(posterHeaders) }
+            .filter { !it.url.startsWith(currentUrl) }
+            .distinctBy { it.url }
 
-        return newMovieLoadResponse(title, currentUrl, TvType.NSFW, currentUrl) {
+        val actors = (document.select("li.icon.fa-star-o a") +
+            document.select("li.fa-star-o a") +
+            document.select("a[href*=/actress/]"))
+            .mapNotNull { it.text().trim().takeIf { n -> n.isNotBlank() } }
+            .distinct()
+            .map { Actor(it) }
+
+        val embedUrls = extractEmbedUrls(document)
+        val loadData = encodeLoadData(currentUrl, embedUrls)
+
+        return newMovieLoadResponse(title, currentUrl, TvType.NSFW, loadData) {
             this.posterUrl       = poster
-            this.posterHeaders   = mapOf(
-                "Referer" to "$mainUrl/",
-                "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-            )
+            this.posterHeaders   = posterHeaders
             this.plot            = description
             this.year            = year
             this.tags            = tags
@@ -160,21 +254,115 @@ class HQPorner : MainAPI() {
         }
     }
 
-    override suspend fun loadLinks(data: String, isCasting: Boolean, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit): Boolean {
-        Log.d("kraptor_$name", "data = ${data}")
-        val document = app.get(data, referer = "${data}/", headers = mapOf(
-            "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:144.0) Gecko/20100101 Firefox/144.0",
-            "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language" to "en-US,en;q=0.5",
-            "Referer" to "${mainUrl}/",
-        )).document
+    private fun extractEmbedUrls(document: Document): List<String> {
+        val urls = LinkedHashSet<String>()
 
-        val iframe =  fixUrlNull(document.selectFirst("iframe[src*=mydaddy]")?.attr("src")) ?: ""
+        fun addIfValid(raw: String?) {
+            val clean = raw?.trim()?.takeIf { it.isNotBlank() } ?: return
+            val fixed = when {
+                clean.startsWith("//") -> "https:$clean"
+                else -> fixUrlNull(clean) ?: return
+            }
+            if (fixed.contains("mydaddy", ignoreCase = true) ||
+                fixed.contains("/video/", ignoreCase = true)
+            ) {
+                urls.add(fixed)
+            }
+        }
 
-//        Log.d("kraptor_$name", "iframe = ${iframe}")
+        document.select(
+            "#playerWrapper iframe, .videoWrapper iframe, iframe[src*=mydaddy], iframe[data-src*=mydaddy], iframe[src], iframe[data-src]"
+        ).forEach { el ->
+            addIfValid(el.attr("src").ifBlank { el.attr("data-src") })
+        }
 
-        loadExtractor(iframe, "${mainUrl}/", subtitleCallback, callback)
+        val html = document.html()
+        ALTPLAYER_REGEX.findAll(html).forEach { match ->
+            addIfValid(match.groupValues.getOrNull(1))
+        }
+        MYDADDY_URL_REGEX.findAll(html).forEach { match ->
+            addIfValid(match.value)
+        }
 
-        return true
+        return urls.toList()
+    }
+
+    private fun encodeLoadData(pageUrl: String, embedUrls: List<String>): String {
+        if (embedUrls.isEmpty()) return pageUrl
+        return JSONObject().apply {
+            put("pageUrl", pageUrl)
+            put("embedUrls", JSONArray(embedUrls))
+        }.toString()
+    }
+
+    private fun decodeLoadData(data: String): Pair<String, List<String>> {
+        val trimmed = data.trim()
+        if (trimmed.startsWith("{")) {
+            val parsed = runCatching {
+                val obj = JSONObject(trimmed)
+                val pageUrl = obj.optString("pageUrl").trim()
+                val arr = obj.optJSONArray("embedUrls")
+                val list = buildList {
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val u = arr.optString(i).trim()
+                            if (u.isNotBlank()) add(u)
+                        }
+                    }
+                }
+                pageUrl to list
+            }.getOrNull()
+            if (parsed != null) return parsed
+        }
+        return trimmed to emptyList()
+    }
+
+    override suspend fun loadLinks(
+        data: String,
+        isCasting: Boolean,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        Log.d("kraptor_$name", "data = $data")
+        val (pageUrl, cachedEmbeds) = decodeLoadData(data)
+
+        val embedUrls = cachedEmbeds.ifEmpty {
+            if (pageUrl.startsWith("http", ignoreCase = true)) {
+                val document = HQPornerAuth.getWithCloudflare(pageUrl, referer = "$mainUrl/").document
+                extractEmbedUrls(document)
+            } else {
+                emptyList()
+            }
+        }
+
+        if (embedUrls.isEmpty()) {
+            Log.w(TAG, "No embed URLs found for $data")
+            return false
+        }
+
+        val emitted = AtomicBoolean(false)
+        val trackedCallback: (ExtractorLink) -> Unit = { link ->
+            emitted.set(true)
+            callback.invoke(link)
+        }
+
+        val ref = pageUrl.takeIf { it.startsWith("http", ignoreCase = true) } ?: "$mainUrl/"
+        embedUrls.forEach { iframe ->
+            runCatching {
+                loadExtractor(iframe, ref, subtitleCallback, trackedCallback)
+            }.onFailure {
+                Log.w(TAG, "loadExtractor failed for $iframe: ${it.message}")
+            }
+
+            if (!emitted.get() && iframe.contains("mydaddy", ignoreCase = true)) {
+                runCatching {
+                    MyDaddyExtractor().getUrl(iframe, ref, subtitleCallback, trackedCallback)
+                }.onFailure {
+                    Log.w(TAG, "MyDaddyExtractor fallback failed for $iframe: ${it.message}")
+                }
+            }
+        }
+
+        return emitted.get()
     }
 }
