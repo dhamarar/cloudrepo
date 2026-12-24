@@ -423,10 +423,10 @@
         "name": "Kingbokep"
     },
     {
-        "fileHash": "sha256-a326b2277e949db22d0246317052c483ddc639cb82dc5c5592bd264bc40d1c8c",
+        "fileHash": "sha256-750ac9ab5e9c5e16855023c298f29add28d2905a89f0e8f92572b9e8df54798c",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/dhamarar/cloudrepo",
-        "fileSize": 30366,
+        "fileSize": 43124,
         "status": 2,
         "language": "id",
         "authors": [
@@ -438,7 +438,7 @@
             "Movie",
             "Anime"
         ],
-        "version": 2,
+        "version": 3,
         "internalName": "Kisskh",
         "description": "Kisskh - Asian Dramas, Movies, Anime",
         "url": "https://raw.githubusercontent.com/dhamarar/cloudrepo/builds/Kisskh.cs3",
