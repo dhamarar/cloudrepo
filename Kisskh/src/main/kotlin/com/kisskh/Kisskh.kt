@@ -279,15 +279,29 @@ class Kisskh : MainAPI() {
 
                 val subs = tryParseJson<List<SubtitleItem>>(subRes)
                 subs?.forEach { sub ->
-                    val src = sub.src
-                    if (!src.isNullOrBlank()) {
+                    val rawSrc = sub.src?.trim()
+                    if (!rawSrc.isNullOrBlank()) {
+                        val fixedSrc = fixUrl(rawSrc)
                         val label = sub.label?.trim()?.ifEmpty { null }
                             ?: sub.land?.trim()?.ifEmpty { null }
                             ?: "Subtitle"
+                        val subUrl = if (KisskhSubtitleProxy.isEncryptedSubtitle(fixedSrc)) {
+                            KisskhSubtitleProxy.registerSubtitle(
+                                url = fixedSrc,
+                                headers = mapOf(
+                                    "User-Agent" to USER_AGENT,
+                                    "Referer" to "$mainUrl/",
+                                    "Origin" to mainUrl,
+                                    "Accept" to "application/json, text/plain, */*"
+                                )
+                            ) ?: fixedSrc
+                        } else {
+                            fixedSrc
+                        }
                         subtitleCallback(
-                            SubtitleFile(
+                            newSubtitleFile(
                                 lang = label,
-                                url = src
+                                url = subUrl
                             )
                         )
                     }
