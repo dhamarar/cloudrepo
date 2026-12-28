@@ -3,8 +3,8 @@ package com.byayzen
 
 import com.lagradost.cloudstream3.plugins.CloudstreamPlugin
 import com.lagradost.cloudstream3.plugins.Plugin
+import android.app.Activity
 import android.content.Context
-import androidx.appcompat.app.AppCompatActivity
 
 @CloudstreamPlugin
 class PimpbunnyPlugin : Plugin() {
@@ -20,7 +20,7 @@ class PimpbunnyPlugin : Plugin() {
         registerMainAPI(Pimpbunny())
 
         this.openSettings = { ctx ->
-            val act = ctx as? AppCompatActivity
+            val act = ctx as? Activity
             if (act != null) {
                 PimpbunnySettingsDialog(act).show()
             }

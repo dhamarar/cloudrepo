@@ -1,6 +1,7 @@
 // ! Bu araç @ByAyzen tarafından | @Cs-GizliKeyif için yazılmıştır.
 package com.byayzen
 
+import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
 import android.content.res.ColorStateList
@@ -17,7 +18,6 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import androidx.appcompat.app.AppCompatActivity
 import com.lagradost.cloudstream3.MainActivity
 
 data class PimpbunnyCategory(
@@ -111,7 +111,7 @@ object PimpbunnySettings {
 }
 
 class PimpbunnySettingsDialog(
-    private val activity: AppCompatActivity,
+    private val activity: Activity,
     private val onSave: () -> Unit = {}
 ) {
     private val colorBg = "#1A1C1E"
