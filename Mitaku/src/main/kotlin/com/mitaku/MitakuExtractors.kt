@@ -7,6 +7,16 @@ import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.utils.*
 import org.json.JSONObject
+import java.math.BigInteger
+import java.security.KeyPairGenerator
+import java.security.MessageDigest
+import java.security.Signature
+import java.security.interfaces.ECPublicKey
+import java.security.spec.ECGenParameterSpec
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.TimeZone
+import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -35,6 +45,36 @@ data class BysePlaybackData(
 data class BysePlaybackResponse(
     @JsonProperty("playback") val playback: BysePlaybackData? = null
 )
+
+data class ByseAccessChallengeResponse(
+    @JsonProperty("challenge_id") val challengeId: String? = null,
+    @JsonProperty("nonce") val nonce: String? = null,
+    @JsonProperty("expires_at") val expiresAt: String? = null
+)
+
+data class ByseAccessAttestResponse(
+    @JsonProperty("viewer_id") val viewerId: String? = null,
+    @JsonProperty("device_id") val deviceId: String? = null,
+    @JsonProperty("token") val token: String? = null,
+    @JsonProperty("confidence") val confidence: Double? = null,
+    @JsonProperty("expires_at") val expiresAt: String? = null
+)
+
+private data class ByseCachedAttestation(
+    val viewerId: String,
+    val deviceId: String,
+    val token: String,
+    val confidence: Double,
+    val expiryMs: Long,
+    val cookieHeader: String
+) {
+    fun toFingerprintMap(): Map<String, Any> = mapOf(
+        "token" to token,
+        "viewer_id" to viewerId,
+        "device_id" to deviceId,
+        "confidence" to confidence
+    )
+}
 
 /**
  * Extractor untuk Byse Platform (bysesayeveum.com, bxpway.org, bysedikamoum.com, ystream.id).
@@ -224,6 +264,308 @@ open class ByseSayeveumExtractor : ExtractorApi() {
             cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(128, ivBytes))
             String(cipher.doFinal(cipherWithTag), Charsets.UTF_8)
         }.getOrNull()
+
+        private const val ATTESTATION_REFRESH_MARGIN_MS = 30_000L
+        private const val DEFAULT_ATTESTATION_TTL_MS = 5 * 60_000L
+        private val attestationCache = ConcurrentHashMap<String, ByseCachedAttestation>()
+
+        private fun base64UrlEncode(bytes: ByteArray): String {
+            return Base64.encodeToString(
+                bytes,
+                Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
+            )
+        }
+
+        private fun sha256Base64Url(input: String): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(input.toByteArray(Charsets.UTF_8))
+            return base64UrlEncode(digest)
+        }
+
+        private fun bigIntToFixedBytes(value: BigInteger, length: Int = 32): ByteArray {
+            val raw = value.toByteArray()
+            val out = ByteArray(length)
+            if (raw.size == length) {
+                System.arraycopy(raw, 0, out, 0, length)
+            } else if (raw.size > length) {
+                System.arraycopy(raw, raw.size - length, out, 0, length)
+            } else {
+                System.arraycopy(raw, 0, out, length - raw.size, raw.size)
+            }
+            return out
+        }
+
+        private fun derToP1363(der: ByteArray, componentLength: Int = 32): ByteArray? {
+            if (der.size < 8 || der[0].toInt() != 0x30) return null
+            var idx = 1
+            var seqLen = der[idx++].toInt() and 0xFF
+            if ((seqLen and 0x80) != 0) {
+                val lenBytes = seqLen and 0x7F
+                if (lenBytes <= 0 || idx + lenBytes > der.size) return null
+                seqLen = 0
+                repeat(lenBytes) {
+                    seqLen = (seqLen shl 8) or (der[idx++].toInt() and 0xFF)
+                }
+            }
+            if (idx >= der.size || der[idx++].toInt() != 0x02) return null
+            val rLen = der[idx++].toInt() and 0xFF
+            if (rLen <= 0 || idx + rLen > der.size) return null
+            val rStart = idx
+            idx += rLen
+
+            if (idx >= der.size || der[idx++].toInt() != 0x02) return null
+            val sLen = der[idx++].toInt() and 0xFF
+            if (sLen <= 0 || idx + sLen > der.size) return null
+            val sStart = idx
+
+            val out = ByteArray(componentLength * 2)
+            copyIntComponent(der, rStart, rLen, out, 0, componentLength)
+            copyIntComponent(der, sStart, sLen, out, componentLength, componentLength)
+            return out
+        }
+
+        private fun copyIntComponent(
+            src: ByteArray,
+            offset: Int,
+            len: Int,
+            dst: ByteArray,
+            dstOffset: Int,
+            componentLength: Int
+        ) {
+            var start = offset
+            var length = len
+            while (length > componentLength && src[start].toInt() == 0) {
+                start++
+                length--
+            }
+            val copyLen = minOf(length, componentLength)
+            val srcPos = start + (length - copyLen)
+            val dstPos = dstOffset + (componentLength - copyLen)
+            System.arraycopy(src, srcPos, dst, dstPos, copyLen)
+        }
+
+        private fun parseExpiryMs(expiresAt: String?): Long {
+            val fallback = System.currentTimeMillis() + DEFAULT_ATTESTATION_TTL_MS
+            val raw = expiresAt?.trim()?.takeIf { it.isNotEmpty() } ?: return fallback
+            val normalized = raw.replace(Regex("""\.\d+(?=Z$|[+-])"""), "")
+            return runCatching {
+                val pattern = if (normalized.endsWith("Z")) {
+                    "yyyy-MM-dd'T'HH:mm:ss'Z'"
+                } else {
+                    "yyyy-MM-dd'T'HH:mm:ssXXX"
+                }
+                val sdf = SimpleDateFormat(pattern, Locale.US).apply {
+                    timeZone = TimeZone.getTimeZone("UTC")
+                }
+                sdf.parse(normalized)?.time ?: fallback
+            }.getOrDefault(fallback)
+        }
+
+        private fun buildBrowserApiHeaders(embedOrigin: String, refererUrl: String): Map<String, String> = mapOf(
+            "User-Agent" to DESKTOP_USER_AGENT,
+            "Accept" to "*/*",
+            "Accept-Language" to "en-US,en;q=0.9",
+            "Origin" to embedOrigin,
+            "Referer" to refererUrl,
+            "Content-Type" to "application/json",
+            "Sec-Fetch-Dest" to "empty",
+            "Sec-Fetch-Mode" to "cors",
+            "Sec-Fetch-Site" to "same-origin"
+        )
+    }
+
+    private suspend fun getAttestation(
+        embedOrigin: String,
+        refererUrl: String,
+        forceRefresh: Boolean = false
+    ): ByseCachedAttestation? {
+        val now = System.currentTimeMillis()
+        if (!forceRefresh) {
+            attestationCache[embedOrigin]?.let { cached ->
+                if (cached.expiryMs - ATTESTATION_REFRESH_MARGIN_MS > now) {
+                    return cached
+                }
+            }
+        }
+
+        val headers = buildBrowserApiHeaders(embedOrigin, refererUrl)
+        return runCatching {
+            val challengeRes = app.post(
+                "$embedOrigin/api/videos/access/challenge",
+                json = emptyMap<String, String>(),
+                headers = headers,
+                timeout = TIMEOUT_SECONDS
+            )
+            if (challengeRes.code !in 200..299) {
+                Log.w(TAG, "Access challenge failed (${challengeRes.code}) for $embedOrigin")
+                return null
+            }
+            val challenge = challengeRes.parsedSafe<ByseAccessChallengeResponse>() ?: return null
+            val challengeId = challenge.challengeId?.takeIf { it.isNotBlank() } ?: return null
+            val nonce = challenge.nonce?.takeIf { it.isNotBlank() } ?: return null
+
+            val keyPair = KeyPairGenerator.getInstance("EC").apply {
+                initialize(ECGenParameterSpec("secp256r1"))
+            }.generateKeyPair()
+            val ecPub = keyPair.public as ECPublicKey
+            val pubJwk = mapOf(
+                "kty" to "EC",
+                "crv" to "P-256",
+                "x" to base64UrlEncode(bigIntToFixedBytes(ecPub.w.affineX, 32)),
+                "y" to base64UrlEncode(bigIntToFixedBytes(ecPub.w.affineY, 32))
+            )
+
+            val derSig = Signature.getInstance("SHA256withECDSA").run {
+                initSign(keyPair.private)
+                update(nonce.toByteArray(Charsets.UTF_8))
+                sign()
+            }
+            val rawSig = derToP1363(derSig, 32) ?: return null
+
+            val clientPayload = mapOf(
+                "user_agent" to DESKTOP_USER_AGENT,
+                "pixel_ratio" to 1,
+                "screen_width" to 1920,
+                "screen_height" to 1080,
+                "color_depth" to 24,
+                "languages" to listOf("en-US", "en"),
+                "timezone" to "Asia/Jakarta",
+                "hardware_concurrency" to 8,
+                "device_memory" to 8,
+                "touch_points" to 0,
+                "webgl_vendor" to "Google Inc. (Intel)",
+                "webgl_renderer" to "ANGLE (Intel, Intel(R) UHD Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)",
+                "canvas_hash" to sha256Base64Url("byse-canvas"),
+                "audio_hash" to sha256Base64Url("byse-audio"),
+                "webgl_params_hash" to sha256Base64Url("byse-webgl"),
+                "fonts_hash" to sha256Base64Url("Arial,Segoe UI,Tahoma,Times New Roman,Verdana"),
+                "codecs_hash" to sha256Base64Url("byse-codecs"),
+                "media_devices" to "ai1ao1vi1",
+                "pointer_type" to "fine,hover",
+                "extra" to mapOf(
+                    "vendor" to "Google Inc.",
+                    "appVersion" to DESKTOP_USER_AGENT.removePrefix("Mozilla/")
+                ),
+                "environment" to mapOf(
+                    "wd" to "false",
+                    "gl" to 0,
+                    "pt" to 0,
+                    "pf" to "Win32",
+                    "ow" to 1920,
+                    "oh" to 1080,
+                    "av" to true,
+                    "sc" to true,
+                    "wk" to mapOf(
+                        "ua" to DESKTOP_USER_AGENT,
+                        "pf" to "Win32"
+                    )
+                )
+            )
+
+            val attestPayload = mapOf(
+                "viewer_id" to "",
+                "device_id" to "",
+                "challenge_id" to challengeId,
+                "nonce" to nonce,
+                "signature" to base64UrlEncode(rawSig),
+                "public_key" to pubJwk,
+                "client" to clientPayload,
+                "storage" to emptyMap<String, Any>(),
+                "attributes" to mapOf("entropy" to "high")
+            )
+
+            val attestRes = app.post(
+                "$embedOrigin/api/videos/access/attest",
+                json = attestPayload,
+                headers = headers,
+                timeout = TIMEOUT_SECONDS
+            )
+            if (attestRes.code !in 200..299) {
+                Log.w(TAG, "Access attest failed (${attestRes.code}) for $embedOrigin")
+                return null
+            }
+            val parsed = attestRes.parsedSafe<ByseAccessAttestResponse>() ?: return null
+            val token = parsed.token?.takeIf { it.isNotBlank() } ?: return null
+            val cookieHeader = attestRes.cookies.entries
+                .joinToString("; ") { "${it.key}=${it.value}" }
+
+            ByseCachedAttestation(
+                viewerId = parsed.viewerId.orEmpty(),
+                deviceId = parsed.deviceId.orEmpty(),
+                token = token,
+                confidence = parsed.confidence ?: 0.0,
+                expiryMs = parseExpiryMs(parsed.expiresAt),
+                cookieHeader = cookieHeader
+            ).also { attestationCache[embedOrigin] = it }
+        }.onFailure { e ->
+            Log.e(TAG, "Device attestation error for $embedOrigin: ${e.message}")
+        }.getOrNull()
+    }
+
+    private suspend fun requestPlayback(
+        embedOrigin: String,
+        code: String,
+        parentOrigin: String,
+        refererUrl: String,
+        attestation: ByseCachedAttestation,
+        useEmbedEndpoint: Boolean
+    ): Pair<Int, BysePlaybackData?> {
+        val prefix = if (useEmbedEndpoint) "embed/" else ""
+        val extraHeaders = buildMap {
+            if (attestation.cookieHeader.isNotBlank()) {
+                put("Cookie", attestation.cookieHeader)
+            }
+            if (useEmbedEndpoint) {
+                val parentHost = parentOrigin.removePrefix("https://").removePrefix("http://")
+                put("X-Embed-Origin", parentHost)
+                put("X-Embed-Parent", "$parentOrigin/")
+            }
+        }
+        val apiHeaders = buildBrowserApiHeaders(embedOrigin, refererUrl) + extraHeaders
+        val fp = attestation.toFingerprintMap()
+
+        val capRes = app.post(
+            "$embedOrigin/api/videos/$code/${prefix}captcha",
+            json = mapOf("fingerprint" to fp),
+            headers = apiHeaders,
+            timeout = TIMEOUT_SECONDS
+        )
+        if (capRes.code !in 200..299) {
+            Log.w(TAG, "Captcha failed (${capRes.code}) for $embedOrigin/$code (${prefix}captcha)")
+            return capRes.code to null
+        }
+        val challenge = capRes.parsedSafe<BysePowChallenge>() ?: return capRes.code to null
+
+        val solution = solvePow(challenge.powNonce, challenge.powDifficulty)
+        val verifyRes = app.post(
+            "$embedOrigin/api/videos/$code/${prefix}captcha/verify",
+            json = mapOf(
+                "pow_token" to challenge.powToken,
+                "solution" to solution,
+                "fingerprint" to fp
+            ),
+            headers = apiHeaders,
+            timeout = TIMEOUT_SECONDS
+        )
+        if (verifyRes.code !in 200..299) {
+            Log.w(TAG, "Captcha verify failed (${verifyRes.code}) for $embedOrigin/$code")
+            return verifyRes.code to null
+        }
+        val captchaToken = verifyRes.parsedSafe<ByseVerifyResponse>()?.token
+            ?.takeIf { it.isNotBlank() }
+            ?: return verifyRes.code to null
+
+        val playRes = app.post(
+            "$embedOrigin/api/videos/$code/${prefix}playback",
+            json = mapOf("fingerprint" to fp),
+            headers = apiHeaders + mapOf("X-Captcha-Token" to captchaToken),
+            timeout = TIMEOUT_SECONDS
+        )
+        if (playRes.code !in 200..299) {
+            Log.w(TAG, "Playback failed (${playRes.code}) for $embedOrigin/$code (${prefix}playback)")
+            return playRes.code to null
+        }
+        return playRes.code to playRes.parsedSafe<BysePlaybackResponse>()?.playback
     }
 
     fun matchesHost(lowerUrl: String): Boolean {
@@ -251,54 +593,50 @@ open class ByseSayeveumExtractor : ExtractorApi() {
             ?: return false
 
         val parentOrigin = ORIGIN_REGEX.find(parentReferer)?.groupValues?.get(1) ?: "https://mitaku.net"
-        val parentHost = parentOrigin.removePrefix("https://").removePrefix("http://")
-
-        val apiHeaders = mapOf(
-            "User-Agent" to DESKTOP_USER_AGENT,
-            "Referer" to cleanUrl,
-            "Origin" to embedOrigin,
-            "Content-Type" to "application/json"
-        )
+        val embedReferer = if (cleanUrl.startsWith(embedOrigin)) cleanUrl else "$embedOrigin/e/$code/"
 
         return runCatching {
-            val capRes = app.post(
-                "$embedOrigin/api/videos/$code/captcha",
-                json = emptyMap<String, String>(),
-                headers = apiHeaders,
-                timeout = TIMEOUT_SECONDS
-            ).parsedSafe<BysePowChallenge>() ?: return@runCatching false
+            var attestation = getAttestation(embedOrigin, embedReferer) ?: return@runCatching false
 
-            val solution = solvePow(capRes.powNonce, capRes.powDifficulty)
-            val verifyRes = app.post(
-                "$embedOrigin/api/videos/$code/captcha/verify",
-                json = mapOf("pow_token" to capRes.powToken, "solution" to solution),
-                headers = apiHeaders,
-                timeout = TIMEOUT_SECONDS
-            ).parsedSafe<ByseVerifyResponse>() ?: return@runCatching false
-
-            val token = verifyRes.token ?: return@runCatching false
-            val playHeaders = apiHeaders + mapOf(
-                "X-Captcha-Token" to token,
-                "X-Embed-Origin" to parentHost,
-                "X-Embed-Parent" to "$parentOrigin/"
+            var (status, playback) = requestPlayback(
+                embedOrigin = embedOrigin,
+                code = code,
+                parentOrigin = parentOrigin,
+                refererUrl = embedReferer,
+                attestation = attestation,
+                useEmbedEndpoint = true
             )
 
-            val playRes = app.post(
-                "$embedOrigin/api/videos/$code/embed/playback",
-                json = mapOf("fingerprint" to emptyMap<String, Any>()),
-                headers = playHeaders,
-                timeout = TIMEOUT_SECONDS
-            ).parsedSafe<BysePlaybackResponse>()?.takeIf { it.playback != null }
-                ?: app.post(
-                    "$embedOrigin/api/videos/$code/playback",
-                    json = mapOf("fingerprint" to emptyMap<String, Any>()),
-                    headers = playHeaders,
-                    timeout = TIMEOUT_SECONDS
-                ).parsedSafe<BysePlaybackResponse>()
-                ?: return@runCatching false
+            // Coba ulang dengan attestasi baru jika token cache ditolak server
+            if (playback == null && (status == 401 || status == 403)) {
+                attestationCache.remove(embedOrigin)
+                attestation = getAttestation(embedOrigin, embedReferer, forceRefresh = true)
+                    ?: return@runCatching false
+                val retryResult = requestPlayback(
+                    embedOrigin = embedOrigin,
+                    code = code,
+                    parentOrigin = parentOrigin,
+                    refererUrl = embedReferer,
+                    attestation = attestation,
+                    useEmbedEndpoint = true
+                )
+                status = retryResult.first
+                playback = retryResult.second
+            }
 
-            val playback = playRes.playback ?: return@runCatching false
-            val decryptedJson = decryptPlayback(playback) ?: return@runCatching false
+            // Cadangan ke endpoint non-embed jika endpoint embed gagal
+            if (playback == null) {
+                playback = requestPlayback(
+                    embedOrigin = embedOrigin,
+                    code = code,
+                    parentOrigin = parentOrigin,
+                    refererUrl = "$embedOrigin/v/$code",
+                    attestation = attestation,
+                    useEmbedEndpoint = false
+                ).second
+            }
+
+            val decryptedJson = playback?.let { decryptPlayback(it) } ?: return@runCatching false
             val sources = JSONObject(decryptedJson).optJSONArray("sources") ?: return@runCatching false
 
             // Deduplikasi URL master.m3u8 agar tidak menghasilkan entri kualitas ganda
