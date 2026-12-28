@@ -20,6 +20,9 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import com.lagradost.nicehttp.NiceResponse
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
@@ -29,7 +32,8 @@ class Vikuy : MainAPI() {
     companion object {
         private const val DEFAULT_DOMAIN = "https://vikuy.click"
         private const val USER_AGENT =
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        private val AGE_CSRF_REGEX = Regex("""name=["']vz_age_csrf["']\s+value=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
     }
 
     override var mainUrl = DEFAULT_DOMAIN
@@ -39,11 +43,132 @@ class Vikuy : MainAPI() {
     override val hasQuickSearch = true
     override val supportedTypes = setOf(TvType.NSFW)
 
+    @Volatile
+    private var sessionCookie: String? = null
+    private val ageGateMutex = Mutex()
+
     private val defaultHeaders: Map<String, String>
         get() = mapOf(
             "User-Agent" to USER_AGENT,
             "Referer" to "$mainUrl/",
         )
+
+    private fun buildHeaders(
+        referer: String = "$mainUrl/",
+        includeCookie: Boolean = true
+    ): Map<String, String> = buildMap {
+        put("User-Agent", USER_AGENT)
+        put("Referer", referer)
+        if (includeCookie) {
+            sessionCookie?.takeIf { it.isNotBlank() }?.let { put("Cookie", it) }
+        }
+    }
+
+    private fun extractCookieHeader(res: NiceResponse, fallback: String? = null): String? {
+        val merged = LinkedHashMap<String, String>()
+        fallback?.split(";")?.forEach { pair ->
+            val name = pair.substringBefore("=", "").trim()
+            val value = pair.substringAfter("=", "").trim()
+            if (name.isNotEmpty() && value.isNotEmpty()) merged[name] = value
+        }
+        val setCookies = runCatching { res.okhttpResponse.headers("Set-Cookie") }.getOrDefault(emptyList())
+        if (setCookies.isNotEmpty()) {
+            setCookies.forEach { raw ->
+                val pair = raw.substringBefore(";").trim()
+                val name = pair.substringBefore("=", "").trim()
+                val value = pair.substringAfter("=", "").trim()
+                if (name.isNotEmpty()) {
+                    if (value.isNotEmpty()) merged[name] = value else merged.remove(name)
+                }
+            }
+        } else {
+            res.cookies.forEach { (k, v) ->
+                if (k.isNotBlank() && v.isNotBlank()) merged[k] = v
+            }
+        }
+        return merged.entries.takeIf { it.isNotEmpty() }?.joinToString("; ") { "${it.key}=${it.value}" }
+    }
+
+    private fun isAgeGate(res: NiceResponse): Boolean {
+        val body = res.text
+        if (res.code == 403 && (
+                body.contains("vz_age_action", ignoreCase = true) ||
+                    body.contains("vz_age_csrf", ignoreCase = true) ||
+                    body.contains("Age confirmation required", ignoreCase = true)
+                )
+        ) {
+            return true
+        }
+        return body.contains("name=\"vz_age_csrf\"", ignoreCase = true) &&
+            body.contains("vz_age_action", ignoreCase = true)
+    }
+
+    private suspend fun confirmAgeGateLocked(targetUrl: String, initialGateRes: NiceResponse? = null): Boolean {
+        val gateUrl = if (initialGateRes != null && AGE_CSRF_REGEX.containsMatchIn(initialGateRes.text)) {
+            targetUrl
+        } else {
+            "$mainUrl/explore.php?tab=latest&safe=0"
+        }
+
+        val gateRes = if (initialGateRes != null && AGE_CSRF_REGEX.containsMatchIn(initialGateRes.text)) {
+            initialGateRes
+        } else {
+            runCatching {
+                app.get(gateUrl, headers = buildHeaders(referer = "$mainUrl/", includeCookie = false))
+            }.getOrNull() ?: return false
+        }
+
+        val csrf = AGE_CSRF_REGEX.find(gateRes.text)?.groupValues?.get(1) ?: return false
+        val preCookie = extractCookieHeader(gateRes, fallback = sessionCookie)
+
+        val confirmHeaders = buildMap {
+            put("User-Agent", USER_AGENT)
+            put("Referer", gateUrl)
+            put("Origin", mainUrl)
+            put("Content-Type", "application/x-www-form-urlencoded")
+            if (!preCookie.isNullOrBlank()) put("Cookie", preCookie)
+        }
+
+        val postRes = runCatching {
+            app.post(
+                url = gateUrl,
+                data = mapOf(
+                    "vz_age_csrf" to csrf,
+                    "vz_age_action" to "confirm"
+                ),
+                headers = confirmHeaders,
+                allowRedirects = false
+            )
+        }.getOrNull() ?: return false
+
+        val confirmedCookie = extractCookieHeader(postRes, fallback = preCookie)
+        runCatching { postRes.okhttpResponse.close() }
+        if (confirmedCookie.isNullOrBlank()) return false
+        sessionCookie = confirmedCookie
+        return true
+    }
+
+    private suspend fun getWithAgeGate(
+        url: String,
+        referer: String = "$mainUrl/"
+    ): NiceResponse {
+        val initialCookie = sessionCookie
+        val firstRes = app.get(url, headers = buildHeaders(referer))
+        if (!isAgeGate(firstRes)) return firstRes
+
+        return ageGateMutex.withLock {
+            val latestCookie = sessionCookie
+            if (!latestCookie.isNullOrBlank() && latestCookie != initialCookie) {
+                val retryRes = app.get(url, headers = buildHeaders(referer))
+                if (!isAgeGate(retryRes)) return@withLock retryRes
+            }
+            if (confirmAgeGateLocked(url, firstRes)) {
+                app.get(url, headers = buildHeaders(referer))
+            } else {
+                firstRes
+            }
+        }
+    }
 
     override val mainPage = mainPageOf(
         "explore.php?tab=latest&safe=0" to "Terbaru",
@@ -60,7 +185,7 @@ class Vikuy : MainAPI() {
             "$mainUrl/${request.data}${separator}page=$page"
         }
 
-        val document = app.get(url, headers = defaultHeaders).document
+        val document = getWithAgeGate(url).document
         val items = parseCards(document)
         val hasNext = document.selectFirst("a[aria-label='Next page'], a.page-link[href*='page=']") != null
 
@@ -83,7 +208,7 @@ class Vikuy : MainAPI() {
         val userSlug = clean.lowercase().replace(" ", "")
         runCatching {
             val userUrl = "$mainUrl/user.php?u=$userSlug${if (page > 1) "&page=$page" else ""}"
-            val userDoc = app.get(userUrl, headers = defaultHeaders).document
+            val userDoc = getWithAgeGate(userUrl).document
             results.addAll(parseCards(userDoc))
         }
 
@@ -92,7 +217,7 @@ class Vikuy : MainAPI() {
             runCatching {
                 val encoded = URLEncoder.encode(clean, "UTF-8")
                 val searchUrl = "$mainUrl/explore.php?tab=latest&q=$encoded${if (page > 1) "&page=$page" else ""}"
-                val res = app.get(searchUrl, headers = defaultHeaders)
+                val res = getWithAgeGate(searchUrl)
                 if (res.code in 200..399) {
                     results.addAll(parseCards(res.document))
                 }
@@ -103,7 +228,7 @@ class Vikuy : MainAPI() {
         if (results.isEmpty() && page <= 2) {
             runCatching {
                 val exploreUrl = "$mainUrl/explore.php?tab=latest&safe=0&page=$page"
-                val exploreDoc = app.get(exploreUrl, headers = defaultHeaders).document
+                val exploreDoc = getWithAgeGate(exploreUrl).document
                 val filtered = parseCards(exploreDoc).filter {
                     it.name.contains(clean, ignoreCase = true)
                 }
@@ -118,7 +243,7 @@ class Vikuy : MainAPI() {
     // ---------------------------------------------------------------- Load
 
     override suspend fun load(url: String): LoadResponse {
-        val document = app.get(url, headers = defaultHeaders).document
+        val document = getWithAgeGate(url).document
 
         val title = document.selectFirst(".video-title-big")?.text()?.trim()
             ?: document.selectFirst("meta[property=og:title]")?.attr("content")?.trim()
@@ -192,7 +317,7 @@ class Vikuy : MainAPI() {
         val rawVideoUrl: String? = if (data.contains(".mp4") || data.contains(".m3u8")) {
             data
         } else {
-            val document = app.get(data, headers = defaultHeaders).document
+            val document = getWithAgeGate(data).document
             val fromVideo = document.selectFirst(
                 "video#mainVid source[src], video source[src], video#mainVid[src], video[src]"
             )?.attr("src")?.takeIf { it.isNotBlank() }
@@ -203,7 +328,7 @@ class Vikuy : MainAPI() {
                 // Cadangan: coba halaman unduhan jika <source> tidak ada di player
                 val videoId = data.substringAfter("v=", "").substringBefore("&")
                 if (videoId.isNotBlank()) {
-                    val dlDoc = app.get("$mainUrl/download.php?v=$videoId", headers = defaultHeaders).document
+                    val dlDoc = getWithAgeGate("$mainUrl/download.php?v=$videoId", referer = data).document
                     dlDoc.selectFirst("a[href*='serve_video.php']")?.attr("href")?.takeIf { it.isNotBlank() }
                 } else null
             }
@@ -213,22 +338,46 @@ class Vikuy : MainAPI() {
 
         val fullRawUrl = fixUrl(rawVideoUrl)
 
-        // 2. Jika melalui serve_video.php, ikuti 302 redirect untuk mendapatkan URL CDN .mp4 langsung
+        // 2. Jika melalui serve_video.php, ikuti 302 redirect dengan Range minimal (bytes=0-1)
         val finalStreamUrl: String = if (fullRawUrl.contains("serve_video.php")) {
             runCatching {
-                val headRes = app.get(
-                    fullRawUrl,
-                    headers = mapOf("Referer" to data),
+                val rangeHeaders = buildHeaders(referer = data) + mapOf("Range" to "bytes=0-1")
+                val firstRes = app.get(
+                    url = fullRawUrl,
+                    headers = rangeHeaders,
                     allowRedirects = false
                 )
-                val loc = headRes.headers["Location"] ?: headRes.headers["location"]
-                if (!loc.isNullOrBlank()) fixUrl(loc) else fullRawUrl
+                val firstCode = firstRes.code
+                val firstLoc = firstRes.headers["Location"] ?: firstRes.headers["location"]
+                runCatching { firstRes.okhttpResponse.close() }
+
+                val (code, loc) = if (firstCode == 403 || firstCode == 401) {
+                    ageGateMutex.withLock {
+                        confirmAgeGateLocked("$mainUrl/explore.php?tab=latest&safe=0")
+                    }
+                    val retryRes = app.get(
+                        url = fullRawUrl,
+                        headers = buildHeaders(referer = data) + mapOf("Range" to "bytes=0-1"),
+                        allowRedirects = false
+                    )
+                    val retryCode = retryRes.code
+                    val retryLoc = retryRes.headers["Location"] ?: retryRes.headers["location"]
+                    runCatching { retryRes.okhttpResponse.close() }
+                    retryCode to retryLoc
+                } else {
+                    firstCode to firstLoc
+                }
+                if (code in 300..399 && !loc.isNullOrBlank()) fixUrl(loc) else fullRawUrl
             }.getOrDefault(fullRawUrl)
         } else {
             fullRawUrl
         }
 
         val isM3u8 = finalStreamUrl.contains(".m3u8")
+        val streamHeaders = buildHeaders(
+            referer = "$mainUrl/",
+            includeCookie = finalStreamUrl.contains("serve_video.php")
+        )
         callback.invoke(
             newExtractorLink(
                 source = this.name,
@@ -237,10 +386,7 @@ class Vikuy : MainAPI() {
                 type = if (isM3u8) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
             ) {
                 this.referer = "$mainUrl/"
-                this.headers = mapOf(
-                    "User-Agent" to USER_AGENT,
-                    "Referer" to "$mainUrl/"
-                )
+                this.headers = streamHeaders
                 this.quality = Qualities.P720.value
             }
         )
