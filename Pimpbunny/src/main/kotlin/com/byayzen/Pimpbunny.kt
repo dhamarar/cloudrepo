@@ -3,6 +3,9 @@
 package com.byayzen
 
 import com.lagradost.api.Log
+import org.json.JSONArray
+import org.json.JSONObject
+import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
@@ -115,10 +118,20 @@ class Pimpbunny : MainAPI() {
         )
     }
 
+    private data class ModelInfo(
+        val name: String,
+        val url: String,
+        val image: String? = null
+    )
+
+    private fun normalizeUrl(url: String): String = url.trim().trimEnd('/')
+
+    // Android 11 AVIF cozemiyor; ?format=avif&quality=100 kalkinca duz .jpg gelir.
+    private fun stripAvif(url: String?): String? =
+        url?.replace(Regex("[?&]format=avif(&quality=\\d+)?"), "")
+
     // attr() eksik ozellikte "" doner (null degil), bu yuzden ?: zinciri calismaz; ilk dolu olani sec.
-    private fun pickImage(img: Element?): String? = rawPickImage(img)
-        // Android 11 AVIF cozemiyor; ?format=avif&quality=100 kalkinca duz .jpg gelir.
-        ?.replace(Regex("[?&]format=avif(&quality=\\d+)?"), "")
+    private fun pickImage(img: Element?): String? = stripAvif(rawPickImage(img))
 
     private fun rawPickImage(img: Element?): String? {
         if (img == null) return null
@@ -130,24 +143,164 @@ class Pimpbunny : MainAPI() {
             ?.substringBefore(",")?.trim()?.substringBefore(" ")?.takeIf { it.isNotEmpty() && !it.startsWith("data:") }
     }
 
+    private fun unwrapAstroValue(value: Any?): Any? {
+        if (value !is JSONArray || value.length() != 2) return value
+        return when (value.optInt(0, -1)) {
+            0 -> unwrapAstroValue(value.opt(1))
+            1 -> (value.opt(1) as? JSONArray) ?: value
+            else -> value
+        }
+    }
+
+    private fun isModelProfileHref(href: String): Boolean {
+        val normalized = normalizeUrl(href)
+        return (normalized.contains("/onlyfans-creators/") || normalized.contains("/onlyfans-models/")) &&
+            normalized != "$mainUrl/onlyfans-creators" &&
+            normalized != "$mainUrl/onlyfans-models"
+    }
+
+    private fun extractVideoModels(document: Document): List<ModelInfo> {
+        val byUrl = LinkedHashMap<String, ModelInfo>()
+
+        fun upsert(url: String, name: String?, image: String?) {
+            val key = normalizeUrl(url)
+            val cleanName = name?.trim()?.takeIf {
+                it.isNotEmpty() &&
+                    !it.equals("Models", ignoreCase = true) &&
+                    !it.equals("Subscribe", ignoreCase = true) &&
+                    !it.equals("Message", ignoreCase = true)
+            }
+            val existing = byUrl[key]
+            if (existing == null) {
+                byUrl[key] = ModelInfo(
+                    name = cleanName.orEmpty(),
+                    url = url,
+                    image = image
+                )
+            } else {
+                byUrl[key] = existing.copy(
+                    name = existing.name.ifEmpty { cleanName.orEmpty() },
+                    image = existing.image ?: image
+                )
+            }
+        }
+
+        // Astro ScrollArea: thumbnail ve isim ayri <a> etiketlerinde oldugu icin URL bazli birlestirilir.
+        document.select("astro-island[opts*=ScrollArea] a[href*=/onlyfans-creators/], astro-island[opts*=ScrollArea] a[href*=/onlyfans-models/]")
+            .forEach { anchor ->
+                val href = fixUrlNull(anchor.attr("href").trim()) ?: return@forEach
+                if (!isModelProfileHref(href)) return@forEach
+                val img = anchor.selectFirst("img")
+                val image = fixUrlNull(pickImage(img))
+                val name = anchor.text().trim().takeIf { it.isNotEmpty() }
+                    ?: img?.attr("alt")?.trim()?.takeIf { it.isNotEmpty() }
+                upsert(href, name, image)
+            }
+
+        if (byUrl.values.none { it.name.isNotEmpty() }) {
+            document.select("ul.pages-view-video-models__OeBRr0 li").forEach { li ->
+                val modelLink = li.selectFirst("div.pages-view-video-model-title__jPOPZM a, a[href*=/onlyfans-creators/], a[href*=/onlyfans-models/]")
+                    ?: return@forEach
+                val modelHref = fixUrlNull(modelLink.attr("href").trim()) ?: return@forEach
+                if (!isModelProfileHref(modelHref)) return@forEach
+                val modelName = modelLink.text().trim().takeIf { it.isNotEmpty() } ?: return@forEach
+                val modelPoster = fixUrlNull(pickImage(li.selectFirst("img")))
+                upsert(modelHref, modelName, modelPoster)
+            }
+        }
+
+        if (byUrl.values.none { it.name.isNotEmpty() }) {
+            document.select("astro-island[opts*=SimilarList][props]").forEach { island ->
+                runCatching {
+                    val props = JSONObject(island.attr("props"))
+                    val modelsNode = unwrapAstroValue(props.opt("models")) as? JSONArray ?: return@forEach
+                    for (i in 0 until modelsNode.length()) {
+                        val item = unwrapAstroValue(modelsNode.opt(i)) as? JSONObject ?: continue
+                        val slug = (unwrapAstroValue(item.opt("slug")) as? String)?.trim()?.trim('/')
+                            ?.takeIf { it.isNotEmpty() } ?: continue
+                        val modelName = (unwrapAstroValue(item.opt("name")) as? String)?.trim()
+                            ?.takeIf { it.isNotEmpty() } ?: continue
+                        val thumb = (unwrapAstroValue(item.opt("thumbnailUrl")) as? String)?.trim()
+                            ?.takeIf { it.isNotEmpty() }
+                        upsert(
+                            url = "$mainUrl/onlyfans-creators/$slug/",
+                            name = modelName,
+                            image = fixUrlNull(stripAvif(thumb))
+                        )
+                    }
+                }.onFailure {
+                    Log.d(tag, "Failed parsing SimilarList models: ${it.message}")
+                }
+            }
+        }
+
+        return byUrl.values.filter { it.name.isNotEmpty() }
+    }
+
+    private fun Element.extractVideoFromAnchor(posterHeadersMap: Map<String, String>): SearchResponse? {
+        val rawHref = this.attr("href").trim()
+        if (rawHref.isEmpty() || rawHref.contains("?")) return null
+        if (!rawHref.startsWith("/") && !rawHref.startsWith(mainUrl)) return null
+
+        val href = fixUrlNull(rawHref) ?: return null
+        val normalized = normalizeUrl(href)
+        if (!normalized.contains("/videos/") || normalized == "$mainUrl/videos") return null
+
+        val titleEl = this.selectFirst(".ui-card-title__igirYJ, .text-truncate")
+        val img = this.selectFirst("img.ui-card-thumbnail__8dZcLX, img")
+        val title = titleEl?.attr("title")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: titleEl?.text()?.trim()?.takeIf { it.isNotEmpty() }
+            ?: img?.attr("alt")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return null
+
+        val posterUrl = fixUrlNull(pickImage(img))
+        return newMovieSearchResponse(title, href, TvType.NSFW) {
+            this.posterUrl = posterUrl
+            this.posterHeaders = posterHeadersMap
+        }
+    }
+
+    private fun extractVideoCards(
+        document: Document,
+        posterHeadersMap: Map<String, String>
+    ): List<SearchResponse> {
+        val astroCards = document.select("a.b6m-video")
+            .mapNotNull { it.extractVideoFromAnchor(posterHeadersMap) }
+        if (astroCards.isNotEmpty()) {
+            return astroCards.distinctBy { normalizeUrl(it.url) }
+        }
+
+        val legacyCards = document.select("div#list_videos_similar_videos_items div.ui-card-root__0dWeQJ, #list_videos_model_video_list_items .ui-card-video__Iv9u1W, div.ui-card-root__0dWeQJ")
+            .mapNotNull { it.toSearchResult(isModel = false, posterHeadersMap = posterHeadersMap) }
+        if (legacyCards.isNotEmpty()) {
+            return legacyCards.distinctBy { normalizeUrl(it.url) }
+        }
+
+        return document.select("a[href*=/videos/]:has(img)")
+            .mapNotNull { it.extractVideoFromAnchor(posterHeadersMap) }
+            .distinctBy { normalizeUrl(it.url) }
+    }
+
     private fun Element.toSearchResult(
         isModel: Boolean = true,
         posterHeadersMap: Map<String, String> = imageHeaders()
     ): SearchResponse? {
         if (this.hasClass("item--adv-thumb") || this.hasClass("js-adv-thumb-item") || this.hasClass("is-adv-randomized") || this.selectFirst("div.qualtiy:contains(AD)") != null) return null
-        val anchor = this.selectFirst("a.ui-card-link__KxRw6l, a")
+        val anchor = this.selectFirst("a.ui-card-link__KxRw6l, a.b6m-video, a")
         val rawHref = anchor?.attr("href")?.trim() ?: return null
         if (rawHref.isEmpty()) return null
         if (!rawHref.startsWith("/") && !rawHref.startsWith(mainUrl)) return null
 
         val href = fixUrlNull(rawHref) ?: return null
-        val normalized = href.trimEnd('/')
+        val normalized = normalizeUrl(href)
         if (normalized == mainUrl || normalized == "$mainUrl/videos" || normalized == "$mainUrl/onlyfans-creators" || normalized == "$mainUrl/categories") {
             return null
         }
 
-        val title = this.selectFirst(".ui-card-title__igirYJ, .text-truncate")?.text()?.trim()
+        val title = anchor.selectFirst(".ui-card-title__igirYJ, .text-truncate")?.text()?.trim()
             ?.takeIf { it.isNotEmpty() }
+            ?: this.selectFirst(".ui-card-title__igirYJ, .text-truncate")?.text()?.trim()
+                ?.takeIf { it.isNotEmpty() }
             ?: return null
         val img = this.selectFirst("img.ui-card-thumbnail__8dZcLX, img")
         val posterUrl = fixUrlNull(pickImage(img))
@@ -228,43 +381,30 @@ class Pimpbunny : MainAPI() {
             .filter { it.isNotEmpty() && !it.equals("Categories", ignoreCase = true) && !it.equals("Tags", ignoreCase = true) }
             .distinct()
 
-        val actors = document.select("ul.pages-view-video-models__OeBRr0 li, div.blocks-model-view-title__7xX3ZF").mapNotNull {
-            val actorName = it.selectFirst("div.pages-view-video-model-title__jPOPZM a, h1, a")?.text()?.trim() ?: return@mapNotNull null
-            if (actorName.equals("Models", ignoreCase = true) || actorName.isEmpty()) return@mapNotNull null
-            val imgElement = it.selectFirst("img")
-            val image = fixUrlNull(pickImage(imgElement))
-            Actor(actorName, image)
-        }.ifEmpty {
-            Regex("""video_models:\s*['"]([^'"]+)['"]""").find(document.html())?.groupValues?.get(1)?.split(",")?.mapNotNull {
-                val n = it.trim()
-                if (n.isNotEmpty()) Actor(n) else null
-            } ?: emptyList()
-        }.distinct()
-
-        val currentImageHeaders = imageHeaders()
-        val castRecommendations = document.select("ul.pages-view-video-models__OeBRr0 li").mapNotNull { li ->
-            val modelLink = li.selectFirst("div.pages-view-video-model-title__jPOPZM a, a[href*=/onlyfans-creators/], a[href*=/onlyfans-models/]")
-                ?: return@mapNotNull null
-            val modelHref = fixUrlNull(modelLink.attr("href").trim()) ?: return@mapNotNull null
-            val modelName = modelLink.text().trim().takeIf { it.isNotEmpty() } ?: return@mapNotNull null
-            if (modelName.equals("Models", ignoreCase = true)) return@mapNotNull null
-            val modelPoster = fixUrlNull(pickImage(li.selectFirst("img")))
-            newTvSeriesSearchResponse(modelName, modelHref, TvType.NSFW) {
-                this.posterUrl = modelPoster
-                this.posterHeaders = currentImageHeaders
-            }
-        }
-
-        val similarRecommendations = document.select("div#list_videos_similar_videos_items div.ui-card-root__0dWeQJ")
-            .ifEmpty { document.select("div.ui-card-root__0dWeQJ") }
-            .distinct()
-            .mapNotNull { it.toSearchResult(posterHeadersMap = currentImageHeaders) }
-
-        val recommendations = (castRecommendations + similarRecommendations)
-            .filter { it.url != url }
-            .distinctBy { it.url }
-
         val isSeries = url.contains("/onlyfans-creators/") || url.contains("/onlyfans-models/") || url.contains("/categories/")
+        val currentImageHeaders = imageHeaders()
+        val currentNormalized = normalizeUrl(url)
+
+        val videoModels = if (isSeries) emptyList() else extractVideoModels(document)
+
+        val actors = if (isSeries) {
+            document.select("div.blocks-model-view-title__7xX3ZF").mapNotNull {
+                val actorName = it.selectFirst("h1, a")?.text()?.trim() ?: return@mapNotNull null
+                if (actorName.equals("Models", ignoreCase = true) || actorName.isEmpty()) return@mapNotNull null
+                val image = fixUrlNull(pickImage(it.selectFirst("img")))
+                Actor(actorName, image)
+            }.ifEmpty {
+                document.selectFirst("h1")?.text()?.trim()?.takeIf { it.isNotEmpty() }
+                    ?.let { listOf(Actor(it, mainPoster)) } ?: emptyList()
+            }.distinct()
+        } else {
+            videoModels.map { Actor(it.name, it.image) }.ifEmpty {
+                Regex("""video_models:\s*['"]([^'"]+)['"]""").find(document.html())?.groupValues?.get(1)?.split(",")?.mapNotNull {
+                    val n = it.trim()
+                    if (n.isNotEmpty()) Actor(n) else null
+                } ?: emptyList()
+            }.distinct()
+        }
 
         return if (isSeries) {
             val episodes = mutableListOf<Episode>()
@@ -280,34 +420,82 @@ class Pimpbunny : MainAPI() {
                     headers = mapOf("Referer" to "$mainUrl/")
                 ).document
 
-                val cards = pageDoc.select("#list_videos_model_video_list_items .ui-card-video__Iv9u1W")
+                val legacyCards = pageDoc.select("#list_videos_model_video_list_items .ui-card-video__Iv9u1W")
                     .ifEmpty { pageDoc.select(".ui-card-video__Iv9u1W, .ui-card-root__0dWeQJ") }
 
-                cards.forEach { card ->
-                    val epHref = fixUrlNull(card.selectFirst("a.ui-card-link__KxRw6l, a")?.attr("href"))
-                    if (epHref != null && epHref.contains("/videos/")) {
-                        episodes.add(newEpisode(epHref) {
-                            this.name = card.selectFirst(".ui-card-title__igirYJ, .text-truncate")?.text()?.trim()
-                            val epImgElement = card.selectFirst("img")
-                            this.posterUrl = if (epImgElement != null) {
-                                fixUrlNull(pickImage(epImgElement))
-                            } else null
-                        })
+                if (legacyCards.isNotEmpty()) {
+                    legacyCards.forEach { card ->
+                        val epHref = fixUrlNull(card.selectFirst("a.ui-card-link__KxRw6l, a")?.attr("href"))
+                        if (epHref != null && epHref.contains("/videos/")) {
+                            episodes.add(newEpisode(epHref) {
+                                this.name = card.selectFirst(".ui-card-title__igirYJ, .text-truncate")?.text()?.trim()
+                                val epImgElement = card.selectFirst("img")
+                                this.posterUrl = if (epImgElement != null) {
+                                    fixUrlNull(pickImage(epImgElement))
+                                } else null
+                            })
+                        }
                     }
+                } else {
+                    pageDoc.select("a.b6m-video")
+                        .ifEmpty { pageDoc.select("a[href*=/videos/]:has(img)") }
+                        .forEach { anchor ->
+                            val video = anchor.extractVideoFromAnchor(currentImageHeaders) ?: return@forEach
+                            episodes.add(newEpisode(video.url) {
+                                this.name = video.name
+                                this.posterUrl = video.posterUrl
+                            })
+                        }
                 }
             }
 
-            newTvSeriesLoadResponse(title, url, TvType.NSFW, episodes.distinctBy { it.data }) {
+            newTvSeriesLoadResponse(title, url, TvType.NSFW, episodes.distinctBy { normalizeUrl(it.data) }) {
                 this.posterUrl = mainPoster ?: actors.firstOrNull()?.image
                 this.posterHeaders = currentImageHeaders
                 this.plot = description
                 this.tags = tags
                 this.duration = duration
                 this.year = year
-                this.recommendations = recommendations
                 addActors(actors)
             }
         } else {
+            val castRecommendations = videoModels.map { model ->
+                newTvSeriesSearchResponse(model.name, model.url, TvType.NSFW) {
+                    this.posterUrl = model.image
+                    this.posterHeaders = currentImageHeaders
+                }
+            }
+
+            // Rekomendasi video diambil dari halaman model terkait (bila ada), bukan hanya similar videos.
+            val modelVideoRecommendations = videoModels.take(2).flatMap { model ->
+                runCatching {
+                    val modelResp = app.get(
+                        model.url,
+                        interceptor = cloudflareKiller,
+                        headers = mapOf("Referer" to url)
+                    )
+                    if (modelResp.code !in 200..299) {
+                        Log.d(tag, "Model recommendations fetch failed for ${model.url} with HTTP ${modelResp.code}")
+                        emptyList()
+                    } else {
+                        extractVideoCards(modelResp.document, currentImageHeaders)
+                    }
+                }.getOrElse {
+                    Log.d(tag, "Model recommendations fetch error for ${model.url}: ${it.message}")
+                    emptyList()
+                }
+            }.filter { normalizeUrl(it.url) != currentNormalized }
+                .distinctBy { normalizeUrl(it.url) }
+
+            val recommendedVideos = modelVideoRecommendations.ifEmpty {
+                extractVideoCards(document, currentImageHeaders)
+                    .filter { normalizeUrl(it.url) != currentNormalized }
+            }
+
+            val recommendations = (castRecommendations + recommendedVideos)
+                .filter { normalizeUrl(it.url) != currentNormalized }
+                .distinctBy { normalizeUrl(it.url) }
+
             newMovieLoadResponse(title, url, TvType.NSFW, url) {
                 this.posterUrl = mainPoster ?: actors.firstOrNull()?.image
                 this.posterHeaders = currentImageHeaders
