@@ -588,10 +588,10 @@
     },
     {
         "iconUrl": "https://mitaku.net/wp-content/uploads/2020/05/cropped-Mitaku-Logo-1-192x192.jpg",
-        "fileHash": "sha256-24e206014618474671a96fd22520d32636987a8dbddb20a36a99d8ae3c5d41bc",
+        "fileHash": "sha256-8fa0f47eccd1383adcb1e3ea70ede104dee32dc80bc6f8cf799cf1f08d604ae8",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/dhamarar/cloudrepo",
-        "fileSize": 79433,
+        "fileSize": 90399,
         "status": 2,
         "language": "en",
         "authors": [
@@ -600,7 +600,7 @@
         "tvTypes": [
             "NSFW"
         ],
-        "version": 2,
+        "version": 3,
         "internalName": "Mitaku",
         "description": "Mitaku - Ero Cosplay Online Video",
         "url": "https://raw.githubusercontent.com/dhamarar/cloudrepo/builds/Mitaku.cs3",
@@ -1007,10 +1007,10 @@
     },
     {
         "iconUrl": "https://vikuy.click/assets/brand/favicon.png",
-        "fileHash": "sha256-9f83d36fb99285b97630a26f51f634a5a720cea27da2fdf931bd6bb44fe20e90",
+        "fileHash": "sha256-db3838cfe8a0c83c0c7e280398eb8ecf4783bb44286f6f3976998c4e59c0ab64",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/dhamarar/cloudrepo",
-        "fileSize": 17224,
+        "fileSize": 24712,
         "status": 2,
         "language": "id",
         "authors": [
@@ -1019,7 +1019,7 @@
         "tvTypes": [
             "NSFW"
         ],
-        "version": 2,
+        "version": 3,
         "internalName": "Vikuy",
         "description": "Vikuy - Nonton video viral terbaru di vikuy.click",
         "url": "https://raw.githubusercontent.com/dhamarar/cloudrepo/builds/Vikuy.cs3",
