@@ -21,6 +21,12 @@ class BunnyShieldKiller : Interceptor {
         const val USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
+        private const val WEBVIEW_TIMEOUT_MS = 18_000L
+        private const val SOLVE_SUCCESS_COOLDOWN_MS = 6_000L
+        private const val SOLVE_FAILURE_COOLDOWN_MS = 10_000L
+        private const val POST_VERIFY_GRACE_MS = 1_500L
+
+        private val SHIELD_COOKIE_NAMES = setOf("bunny_shield", "bunny_shield_chk")
         private val NEVER = Regex(".^")
         private val ANY_URL = Regex(".")
         private val NON_HTML_PATH = Regex(
@@ -50,12 +56,21 @@ class BunnyShieldKiller : Interceptor {
     // Site cerezleri (kt_acctoken, PHPSESSID, bunny_shield, bunny_shield_chk, bunny_shield_id_...).
     private val jar = ConcurrentHashMap<String, String>()
     private val solveLock = Any()
+    @Volatile
+    private var lastSolveCompletedAtMs = 0L
+    @Volatile
+    private var lastSolveSucceeded = false
+    @Volatile
+    private var lastSolveFailedAtMs = 0L
+    @Volatile
+    private var lastSolvedShieldValue: String? = null
 
     fun currentUserAgent(): String =
         WebViewResolver.webViewUserAgent?.takeIf { it.isNotBlank() } ?: USER_AGENT
 
     override fun intercept(chain: Interceptor.Chain): Response {
         val originalRequest = chain.request()
+        val requestStartedAtMs = System.currentTimeMillis()
         val firstResponse = chain.proceed(withBrowserHeaders(originalRequest))
         collectSetCookies(firstResponse)
 
@@ -65,11 +80,15 @@ class BunnyShieldKiller : Interceptor {
 
         val challengeUrl = resolveChallengePageUrl(originalRequest)
         val beforeSolveCookies = snapshotCookies(challengeUrl)
-        firstResponse.close()
 
-        val solved = solveChallenge(challengeUrl, beforeSolveCookies)
+        val solved = solveChallenge(challengeUrl, beforeSolveCookies, requestStartedAtMs)
         Log.d(TAG, "Bunny Shield challenge for $challengeUrl solved=$solved")
 
+        if (!solved) {
+            return firstResponse
+        }
+
+        firstResponse.close()
         return chain.proceed(withBrowserHeaders(originalRequest))
     }
 
@@ -89,6 +108,13 @@ class BunnyShieldKiller : Interceptor {
             snippet.contains("Establishing a secure connection", ignoreCase = true)
     }
 
+    private fun originOf(url: String): String {
+        val scheme = url.substringBefore("://", "https")
+        val rest = url.substringAfter("://", url)
+        val host = rest.substringBefore("/")
+        return "$scheme://$host/"
+    }
+
     private fun resolveChallengePageUrl(request: Request): String {
         val url = request.url
         val origin = "${url.scheme}://${url.host}"
@@ -105,24 +131,56 @@ class BunnyShieldKiller : Interceptor {
         return "$origin/"
     }
 
-    private fun solveChallenge(challengeUrl: String, beforeSolveCookies: Map<String, String>): Boolean {
+    private fun solveChallenge(
+        challengeUrl: String,
+        beforeSolveCookies: Map<String, String>,
+        requestStartedAtMs: Long
+    ): Boolean {
         synchronized(solveLock) {
+            val now = System.currentTimeMillis()
+            val origin = originOf(challengeUrl)
+            syncCookiesFromWebView(origin)
             syncCookiesFromWebView(challengeUrl)
-            val afterWaitCookies = snapshotCookies(challengeUrl)
+
+            val afterWaitCookies = HashMap(jar)
             val prevShield = beforeSolveCookies["bunny_shield"]
+            val prevShieldChk = beforeSolveCookies["bunny_shield_chk"]
             val currShield = afterWaitCookies["bunny_shield"]
-            if (!currShield.isNullOrEmpty() && currShield != prevShield) {
+            val currShieldChk = afterWaitCookies["bunny_shield_chk"]
+
+            val shieldRefreshed =
+                (!currShield.isNullOrEmpty() && currShield != prevShield) ||
+                    (!currShieldChk.isNullOrEmpty() && currShieldChk != prevShieldChk)
+            if (shieldRefreshed) {
                 return true
             }
 
-            // Suresi dolmus bunny_shield cerezlerini temizle ki WebView yeni challenge alabilsin.
-            jar.remove("bunny_shield")
-            jar.remove("bunny_shield_chk")
+            if (lastSolveSucceeded &&
+                lastSolveCompletedAtMs > requestStartedAtMs &&
+                !lastSolvedShieldValue.isNullOrEmpty()
+            ) {
+                return true
+            }
+
+            if (lastSolveCompletedAtMs > 0L &&
+                lastSolveSucceeded &&
+                (now - lastSolveCompletedAtMs) < SOLVE_SUCCESS_COOLDOWN_MS
+            ) {
+                Log.d(TAG, "Skipping WebView solve during post-success cooldown for $challengeUrl")
+                return false
+            }
+
+            if (lastSolveFailedAtMs > 0L && (now - lastSolveFailedAtMs) < SOLVE_FAILURE_COOLDOWN_MS) {
+                Log.d(TAG, "Skipping WebView solve during failure cooldown for $challengeUrl")
+                return false
+            }
 
             val pageReady = AtomicBoolean(false)
+            val verifyPowSeen = AtomicBoolean(false)
+            val verifyPowAtMs = java.util.concurrent.atomic.AtomicLong(0L)
             val solverHeaders = buildMap {
                 put("Referer", challengeUrl)
-                mergedCookieHeader(challengeUrl, null)?.let { put("Cookie", it) }
+                cookieHeaderWithoutShield()?.let { put("Cookie", it) }
             }
 
             runCatching {
@@ -139,16 +197,37 @@ class BunnyShieldKiller : Interceptor {
                                 pageReady.set(true)
                             }
                         },
-                        timeout = 25_000L
+                        timeout = WEBVIEW_TIMEOUT_MS
                     ).resolveUsingWebView(
                         url = challengeUrl,
                         referer = challengeUrl,
                         headers = solverHeaders,
-                        requestCallBack = {
-                            syncCookiesFromWebView(challengeUrl)
-                            val newShield = jar["bunny_shield"]
-                            val hasFreshShield = !newShield.isNullOrEmpty() && newShield != prevShield
-                            hasFreshShield || pageReady.get()
+                        requestCallBack = { req ->
+                            val reqUrl = req.url.toString()
+                            if (reqUrl.contains("/.bunny-shield/verify-pow", ignoreCase = true)) {
+                                if (verifyPowSeen.compareAndSet(false, true)) {
+                                    verifyPowAtMs.set(System.currentTimeMillis())
+                                }
+                            }
+                            if (pageReady.get()) {
+                                return@resolveUsingWebView true
+                            }
+                            val isShieldResource = reqUrl.contains("/.bunny-shield/", ignoreCase = true) ||
+                                reqUrl.contains("shield-templates", ignoreCase = true)
+                            if (verifyPowSeen.get() && !isShieldResource) {
+                                syncCookiesFromWebView(origin)
+                                syncCookiesFromWebView(challengeUrl)
+                                val newShield = jar["bunny_shield"]
+                                val newChk = jar["bunny_shield_chk"]
+                                val hasFreshShield =
+                                    (!newShield.isNullOrEmpty() && newShield != prevShield) ||
+                                        (!newChk.isNullOrEmpty() && newChk != prevShieldChk)
+                                val elapsed = System.currentTimeMillis() - verifyPowAtMs.get()
+                                if (hasFreshShield && elapsed >= POST_VERIFY_GRACE_MS) {
+                                    return@resolveUsingWebView true
+                                }
+                            }
+                            false
                         }
                     )
                 }
@@ -156,10 +235,30 @@ class BunnyShieldKiller : Interceptor {
                 Log.e(TAG, "WebView challenge solver error: ${it.message}")
             }
 
+            flushCookieManager()
+            syncCookiesFromWebView(origin)
             syncCookiesFromWebView(challengeUrl)
             val finalShield = jar["bunny_shield"]
-            return pageReady.get() || (!finalShield.isNullOrEmpty() && finalShield != prevShield)
+            val finalChk = jar["bunny_shield_chk"]
+            val finishedAt = System.currentTimeMillis()
+            val solved = pageReady.get() ||
+                (!finalShield.isNullOrEmpty() && finalShield != prevShield) ||
+                (!finalChk.isNullOrEmpty() && finalChk != prevShieldChk)
+
+            lastSolveCompletedAtMs = finishedAt
+            lastSolveSucceeded = solved
+            if (solved) {
+                lastSolvedShieldValue = finalShield ?: finalChk
+                lastSolveFailedAtMs = 0L
+            } else {
+                lastSolveFailedAtMs = finishedAt
+            }
+            return solved
         }
+    }
+
+    private fun flushCookieManager() {
+        runCatching { CookieManager.getInstance()?.flush() }
     }
 
     private fun collectSetCookies(response: Response) {
@@ -190,8 +289,16 @@ class BunnyShieldKiller : Interceptor {
     }
 
     private fun snapshotCookies(url: String): Map<String, String> {
+        syncCookiesFromWebView(originOf(url))
         syncCookiesFromWebView(url)
         return HashMap(jar)
+    }
+
+    private fun cookieHeaderWithoutShield(): String? {
+        return jar.entries
+            .filter { it.key !in SHIELD_COOKIE_NAMES && it.value.isNotBlank() }
+            .joinToString("; ") { "${it.key}=${it.value}" }
+            .takeIf { it.isNotEmpty() }
     }
 
     private fun withBrowserHeaders(request: Request): Request {
@@ -225,6 +332,7 @@ class BunnyShieldKiller : Interceptor {
     }
 
     private fun mergedCookieHeader(url: String, existing: String?): String? {
+        syncCookiesFromWebView(originOf(url))
         syncCookiesFromWebView(url)
         if (existing.isNullOrBlank() && jar.isEmpty()) return null
         val merged = LinkedHashMap<String, String>()
@@ -238,6 +346,7 @@ class BunnyShieldKiller : Interceptor {
     }
 
     private fun cookies(url: String): String? {
+        syncCookiesFromWebView(originOf(url))
         syncCookiesFromWebView(url)
         return jar.entries.joinToString("; ") { "${it.key}=${it.value}" }.takeIf { it.isNotEmpty() }
     }

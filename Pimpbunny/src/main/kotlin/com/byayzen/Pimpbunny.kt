@@ -26,40 +26,12 @@ class Pimpbunny : MainAPI() {
     private fun imageHeaders(): Map<String, String> =
         cloudflareKiller.imageHeaders("$mainUrl/")
 
-    override val mainPage = mainPageOf(
-        "${mainUrl}/videos" to "Newest Videos",
-        "${mainUrl}/" to "Featured Videos",
-        "${mainUrl}/onlyfans-creators/" to "Newest Models",
-        "${mainUrl}/categories/4k/" to "4K",
-        "${mainUrl}/categories/anal/" to "Anal",
-        "${mainUrl}/categories/asian/" to "Asian",
-        "${mainUrl}/categories/bbc/" to "BBC",
-        "${mainUrl}/categories/bdsm/" to "BDSM",
-        "${mainUrl}/categories/big-boobs/" to "Big Boobs",
-        "${mainUrl}/categories/bizarre-porn/" to "Bizarre",
-        "${mainUrl}/categories/blowjob/" to "Blowjob",
-        "${mainUrl}/categories/bunnies/" to "Bunnies",
-        "${mainUrl}/categories/bwc/" to "BWC",
-        "${mainUrl}/categories/cosplay/" to "Cosplay",
-        "${mainUrl}/categories/deep-throat/" to "Deep Throat",
-        "${mainUrl}/categories/double-penetration/" to "Double Penetration",
-        "${mainUrl}/categories/exclusive/" to "Exclusive",
-        "${mainUrl}/categories/feet/" to "Feet",
-        "${mainUrl}/categories/fetish/" to "Fetish",
-        "${mainUrl}/categories/gang-bang/" to "Gang Bang",
-        "${mainUrl}/categories/latina/" to "Latina",
-        "${mainUrl}/categories/lesbian/" to "Lesbian",
-        "${mainUrl}/categories/masturbation/" to "Masturbation",
-        "${mainUrl}/categories/milf/" to "MILF",
-        "${mainUrl}/categories/outdoor/" to "Outdoor",
-        "${mainUrl}/categories/pawg/" to "PAWG",
-        "${mainUrl}/categories/petite/" to "Petite",
-        "${mainUrl}/categories/seduction/" to "Seduction",
-        "${mainUrl}/categories/sex/" to "Sex",
-        "${mainUrl}/categories/striptease/" to "Striptease",
-        "${mainUrl}/categories/teen/" to "Teen",
-        "${mainUrl}/categories/threesome/" to "Threesome"
-    )
+    override val mainPage: List<MainPageData>
+        get() = mainPageOf(
+            *PimpbunnySettings.getEnabledCategories(PimpbunnyPlugin.appContextOrNull())
+                .map { "${mainUrl}${it.path}" to it.name }
+                .toTypedArray()
+        )
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         if (request.name == "Featured Videos" && page > 1) {
@@ -466,26 +438,30 @@ class Pimpbunny : MainAPI() {
                 }
             }
 
-            // Rekomendasi video diambil dari halaman model terkait (bila ada), bukan hanya similar videos.
-            val modelVideoRecommendations = videoModels.take(2).flatMap { model ->
-                runCatching {
-                    val modelResp = app.get(
-                        model.url,
-                        interceptor = cloudflareKiller,
-                        headers = mapOf("Referer" to url)
-                    )
-                    if (modelResp.code !in 200..299) {
-                        Log.d(tag, "Model recommendations fetch failed for ${model.url} with HTTP ${modelResp.code}")
+            // Rekomendasi video dari halaman model (opsional di Settings, default OFF agar tidak memicu challenge tambahan).
+            val modelVideoRecommendations = if (PimpbunnySettings.isFetchModelRecommendations(PimpbunnyPlugin.appContextOrNull())) {
+                videoModels.take(2).flatMap { model ->
+                    runCatching {
+                        val modelResp = app.get(
+                            model.url,
+                            interceptor = cloudflareKiller,
+                            headers = mapOf("Referer" to url)
+                        )
+                        if (modelResp.code !in 200..299) {
+                            Log.d(tag, "Model recommendations fetch failed for ${model.url} with HTTP ${modelResp.code}")
+                            emptyList()
+                        } else {
+                            extractVideoCards(modelResp.document, currentImageHeaders)
+                        }
+                    }.getOrElse {
+                        Log.d(tag, "Model recommendations fetch error for ${model.url}: ${it.message}")
                         emptyList()
-                    } else {
-                        extractVideoCards(modelResp.document, currentImageHeaders)
                     }
-                }.getOrElse {
-                    Log.d(tag, "Model recommendations fetch error for ${model.url}: ${it.message}")
-                    emptyList()
-                }
-            }.filter { normalizeUrl(it.url) != currentNormalized }
-                .distinctBy { normalizeUrl(it.url) }
+                }.filter { normalizeUrl(it.url) != currentNormalized }
+                    .distinctBy { normalizeUrl(it.url) }
+            } else {
+                emptyList()
+            }
 
             val recommendedVideos = modelVideoRecommendations.ifEmpty {
                 extractVideoCards(document, currentImageHeaders)
